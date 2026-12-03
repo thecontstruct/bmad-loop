@@ -65,6 +65,7 @@ from bmad_loop.adapters.base import (
     SessionSpec,
 )
 from bmad_loop.adapters.mock import MockAdapter
+from bmad_loop.adapters.tmux_base import TmuxError
 from bmad_loop.engine import (
     _UNREADABLE_LEDGER_DIGEST,
     Engine,
@@ -2405,6 +2406,35 @@ def test_adapter_crash_journals_aborted_session_end(project, monkeypatch):
     assert "tokens_weighted" not in ends[0]
 
 
+def test_window_launch_failure_crashes_the_run_instead_of_a_no_work_pause(project, monkeypatch):
+    """A multiplexer that exits 0 without creating the session's window raises
+    TmuxError from start_session (#1061), where a real adapter's new_window
+    sits, outside adapter.run's try. The run crashes loud and resumable: an
+    aborted session-end names the error, run-crash records it, and nothing
+    pauses as "no work produced", the misdiagnosis an empty window id caused.
+    tests/test_generic_tmux.py pins that the real backend's raise reaches
+    here through GenericTmuxAdapter.run."""
+    monkeypatch.setattr("bmad_loop.engine.kill_session", lambda rid: None)
+    write_sprint(project, {"epic-1": "backlog", "1-1-a": "ready-for-dev"})
+    engine, adapter = make_engine(project, [])
+
+    def no_window(_spec):
+        raise TmuxError("tmux new-window -n '-a' in session 's' exited 0 but printed no window id")
+
+    monkeypatch.setattr(adapter, "start_session", no_window)
+
+    summary = engine.run()
+
+    assert summary.crashed
+    entries = engine.journal.entries()
+    crashes = [e for e in entries if e["kind"] == "run-crash"]
+    assert [c["error"] for c in crashes] == ["TmuxError"]
+    ends = [e for e in entries if e["kind"] == "session-end"]
+    assert [(e["status"], e["error"]) for e in ends] == [("aborted", "TmuxError")]
+    assert not [e for e in entries if e["kind"] == "run-paused"]
+    assert not engine.state.paused_reason
+
+
 def test_timeout_session_end_carries_fire_forensics(project):
     """A timed-out session's end entry records when the timeout fired, the
     fire→journal teardown gap, and which clock had expired."""
@@ -3342,6 +3372,58 @@ def test_resume_committing_finishes_commit_to_done(project):
     assert "resume-commit" in kinds and "story-done" in kinds
     assert "resume-restart" not in kinds
     assert "rollback-manual-required" not in kinds
+
+
+class _PreCommitSpyBus:
+    """Hook-bus double that binds only `pre_commit` and records its context."""
+
+    def __init__(self):
+        self.seen: list = []
+
+    def active(self, stage):
+        return stage == "pre_commit"
+
+    def emit(self, stage, ctx):
+        self.seen.append(ctx)
+        return ctx
+
+
+def test_gate_started_at_survives_committing_resume(project):
+    """The resume arm drives a persisted COMMITTING task through
+    `_finalize_commit_phase` without re-running the gate, so its pre_commit hook
+    must see the stamp the pre-crash gate pass persisted — never a fresh one,
+    which would postdate every report that pass wrote.
+
+    Ablation: drop `gate_started_at=` from `Engine._make_context`, or re-stamp in
+    `_finalize_commit_phase`, and this FAILS."""
+    engine, _ = make_engine(project, [])
+    committing_crash_state(project, engine)
+    stamp = 1764720000.5
+    engine.state.tasks["1-1-a"].gate_started_at = stamp
+    engine._save()  # as the COMMITTING save persists it
+
+    resumed, adapter = resume_engine(project, engine, [])
+    spy = _PreCommitSpyBus()
+    resumed._bus = spy
+    summary = resumed.run()
+
+    assert summary.done == 1 and not summary.paused
+    assert adapter.sessions == []  # the gate was not re-run
+    assert [ctx.gate_started_at for ctx in spy.seen] == [stamp]
+    assert load_state(resumed.run_dir).tasks["1-1-a"].gate_started_at == stamp
+
+
+def test_unstamped_committing_resume_hands_plugins_none(project):
+    """A COMMITTING task persisted before the stamp existed resumes with
+    `gate_started_at` None on the context (0.0 is "never stamped"), not epoch 0."""
+    engine, _ = make_engine(project, [])
+    committing_crash_state(project, engine)
+
+    resumed, _ = resume_engine(project, engine, [])
+    spy = _PreCommitSpyBus()
+    resumed._bus = spy
+    assert resumed.run().done == 1
+    assert [ctx.gate_started_at for ctx in spy.seen] == [None]
 
 
 def test_resume_committing_post_squash_still_one_commit(project):
