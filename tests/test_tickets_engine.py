@@ -23,6 +23,7 @@ from conftest import (
     EpicSpec,
     FakeTicketTree,
     V7Layout,
+    assert_work_clock_invariants,
     git,
     run_tickets,
     scripted_verify_runner,
@@ -33,7 +34,7 @@ from conftest import (
 from bmad_loop import runs, tickets_engine, tickets_source, verify
 from bmad_loop.adapters.base import SessionResult, SessionSpec
 from bmad_loop.adapters.mock import MockAdapter
-from bmad_loop.bmadconfig import load_paths
+from bmad_loop.bmadconfig import active_initiative, load_paths
 from bmad_loop.engine import USAGE_RELAUNCH_RESUME, Engine, RunPaused, SpecStatusWriteRefused
 from bmad_loop.frontmatter import parse_frontmatter, status_of
 from bmad_loop.journal import Journal, load_state, save_state
@@ -49,7 +50,9 @@ from bmad_loop.model import (
     Phase,
     RunState,
     StoryTask,
+    TicketBinding,
 )
+from bmad_loop.plugins import TicketView
 from bmad_loop.policy import (
     GatesPolicy,
     LimitsPolicy,
@@ -89,20 +92,38 @@ def make_engine(
     policy: Policy | None = None,
     script: list | None = None,
     registry=None,
+    child: str | None = None,
     **state_fields,
 ):
     """A TicketsEngine over ``layout`` reading ``tree``, pinned to the layout's
     initiative as `runsetup.build_run_state` pins a tickets run. ``registry`` is an
-    optional plugin registry (default: none)."""
+    optional plugin registry (default: none). With ``child``, a chained run's
+    engine side: the state pins that child of the layout's (live, parent)
+    initiative and the paths are re-rooted on it by `runs.paths_for_state`; ``tree``
+    is not routed through the child folder (the factory ignores ``folder``)."""
     paths = load_paths(layout.project, want_tickets=True)
+    initiative, folder = layout.initiative, layout.initiative_folder
+    if child is not None:
+        paths = runs.paths_for_state(
+            paths,
+            RunState(
+                run_id="test-run",
+                project="",
+                started_at="",
+                initiative=child,
+                parent_initiative=layout.initiative,
+            ),
+        )
+        state_fields["parent_initiative"] = layout.initiative
+        initiative, folder = child, paths.initiative_folder
     run_dir = layout.project / ".bmad-loop" / "runs" / "test-run"
     adapter = MockAdapter(list(script or []))
     state = RunState(
         run_id="test-run",
         project=str(layout.project),
         started_at="now",
-        initiative=layout.initiative,
-        initiative_folder=str(layout.initiative_folder),
+        initiative=initiative,
+        initiative_folder=str(folder),
         **state_fields,
     )
     built: list[tuple[Path, str | None]] = []
@@ -278,6 +299,7 @@ def test_refine_ticket_pauses(project_v7):
     assert persisted.tasks == {}
     assert [e["ref"] for e in _kinds(engine, "ticket-refine-pause")] == ["1.1"]
     assert adapter.sessions == []
+    assert_work_clock_invariants(load_state(engine.run_dir))
 
 
 def test_refined_plan_checkpoint_pauses_before_dispatch(project_v7):
@@ -1581,6 +1603,31 @@ def test_mark_done_never_policy_leaves_built(project_v7):
     assert len(adapter.sessions) == 1
     assert _committed_status(project_v7, task.commit_sha, plan) == "built"
     assert tree.marks == [] and tree.restores == []
+
+
+def test_tickets_task_worked_time_recorded(project_v7, monkeypatch):
+    """Tickets mode inherits the base engine's worked-time clock: a ticket built
+    to done carries the build session's wall time, banked and closed. Time is
+    driven through `engine._wall_now`, never slept."""
+    clock = [5_000_000_000.0]
+    monkeypatch.setattr("bmad_loop.engine._wall_now", lambda: clock[0])
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    plan = Path(tree.finds["1.1"].plan)
+    builds = _builds(project_v7, tree, plan)
+
+    def timed_build(spec: SessionSpec) -> SessionResult:
+        clock[0] += 42.0
+        return builds(spec)
+
+    pol = dataclasses.replace(_policy(), tickets=TicketsPolicy(mark_done="never"))
+    engine, _ = make_engine(project_v7, tree, policy=pol, script=[timed_build], max_stories=1)
+
+    engine.run()
+
+    task = load_state(engine.run_dir).tasks["1.1"]
+    assert task.phase == Phase.DONE
+    assert (task.worked_s, task.restart_worked_s, task.worked_since) == (42.0, 42.0, None)
+    assert_work_clock_invariants(load_state(engine.run_dir))
 
 
 def _reviews(layout: V7Layout, plan: Path):
@@ -4655,10 +4702,11 @@ def test_verify_reuse_tickets_operator_park_gate_reuses(project_v7, monkeypatch)
 # ----------------------------------------------- plugin context + TEA unit identity
 
 
-def _tea_run(layout: V7Layout, monkeypatch):
+def _tea_run(layout: V7Layout, monkeypatch, *, child: str | None = None):
     """Drive ticket 1.1 to DONE with the bundled TEA plugin injecting its six
-    workflows (review off, so the gates follow dev directly). Returns the engine,
-    the six workflow specs and every pre_commit HookContext the engine built."""
+    workflows (review off, so the gates follow dev directly) — in a chained run of
+    ``child`` when given (`make_engine`). Returns the engine, the six workflow specs
+    and every pre_commit HookContext the engine built."""
     from bmad_loop.plugins import PluginRegistry
     from bmad_loop.policy import PluginsPolicy
 
@@ -4683,6 +4731,7 @@ def _tea_run(layout: V7Layout, monkeypatch):
         registry=registry,
         script=[_builds(layout, tree, plan), *([workflow] * 6)],
         max_stories=1,
+        child=child,
     )
     seen: list = []
     real = engine._make_context
@@ -4713,23 +4762,63 @@ def _tea_module():
 
 
 def test_pre_commit_ctx_carries_ticket_and_initiative(project_v7, monkeypatch):
-    """A ticket's pre_commit context carries its binding and the run's own
-    initiative (`RunState.initiative`), which TEA turns into the ticket's run key.
-    Ablation: drop `ticket=` or `initiative=` from `Engine._make_context` and this
-    FAILS."""
+    """A ticket's pre_commit context carries the view of its binding and the run's
+    own initiative (`RunState.initiative`), which TEA turns into the ticket's run
+    key. Ablation: drop `ticket=` or `initiative=` from `Engine._make_context` and
+    this FAILS."""
     engine, _, seen = _tea_run(project_v7, monkeypatch)
 
     assert len(seen) == 1
     ctx = seen[0]
     task = engine.state.tasks["1.1"]
     assert task.ticket is not None
-    assert ctx.ticket == task.ticket
+    assert ctx.ticket == TicketView.from_binding(task.ticket)
     assert ctx.initiative == engine.state.initiative == project_v7.initiative
     assert ctx.sweep_bundle is False
     assert ctx.gate_started_at == task.gate_started_at > 0
     initiative = project_v7.initiative.removeprefix("initiative-")
     epic = f"e{task.ticket.epic_id}" if task.ticket.epic_id else task.ticket.epic_slug
     assert _tea_module()._run_key(ctx) == f"story-{initiative}--{epic}-s1"
+
+
+def test_chained_pre_commit_ctx_carries_the_child_initiative(project_v7, monkeypatch):
+    """DW-653: in a chained run the run's own initiative is the child while the
+    live `[core] active_initiative` still names the parent, so the pre_commit
+    context must carry the child — and TEA must key the ticket by it — never the
+    live config's value. (The engine's own paths are the child's by construction:
+    `runs.tree_pin` refuses parent-rooted ones.) Ablation (performed): pass
+    `initiative=bmadconfig.active_initiative(self.paths.project)` in
+    `Engine._make_context` and this FAILS."""
+    child = "initiative-child"
+    engine, _, seen = _tea_run(project_v7, monkeypatch, child=child)
+
+    parent = active_initiative(project_v7.project)
+    assert parent == project_v7.initiative != child
+    assert engine.state.initiative == engine.paths.active_initiative == child
+    assert engine.state.parent_initiative == parent
+    assert len(seen) == 1
+    ctx = seen[0]
+    assert ctx.initiative == child
+    assert _tea_module()._run_key(ctx) == "story-child--e1-s1"
+
+
+def test_pre_commit_ctx_ticket_exposes_no_persisted_only_field(project_v7, monkeypatch):
+    """DW-651: the context the engine hands plugins carries a `TicketView`, never the
+    persisted `TicketBinding`, so no binding-only field (title, plan, risk, the
+    checkpoint flags, ... and any field added later) is reachable through
+    `ctx.ticket`. Ablation: pass `ticket=task.ticket` in `Engine._make_context` and
+    this FAILS (the context's type guard refuses it)."""
+    _, _, seen = _tea_run(project_v7, monkeypatch)
+
+    ticket = seen[0].ticket
+    assert type(ticket) is TicketView
+    stable = {f.name for f in dataclasses.fields(TicketView)}
+    assert stable == {"ref", "id", "epic_slug", "epic_id"}
+    persisted_only = {f.name for f in dataclasses.fields(TicketBinding)} - stable
+    assert persisted_only  # the binding does carry more than the view
+    for name in sorted(persisted_only):
+        assert not hasattr(ticket, name), name
+    assert not hasattr(ticket, "to_dict")
 
 
 def test_unit_ref_renders_in_all_six_tea_prompts_for_a_ticket(project_v7, monkeypatch):

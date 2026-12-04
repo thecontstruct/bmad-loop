@@ -2854,6 +2854,44 @@ def test_status_json_carries_the_usage_relaunch_refunds(project, capsys):
     assert entry_done["review_usage_relaunches"] == 0
 
 
+def test_status_json_task_worked_time(project, capsys):
+    """The task doc carries the engine-recorded worked time additively: the
+    banked totals and the open stretch's start as state.json holds them, and
+    null for each on a task whose time was never tracked, never a
+    healthy-looking 0.
+    Ablation: drop the keys from the status task projection and this FAILS on
+    the missing key."""
+    from bmad_loop.model import Phase, StoryTask
+
+    timed = StoryTask(story_key="1-1-login", epic=1, phase=Phase.DEV_RUNNING)
+    timed.worked_s, timed.restart_worked_s, timed.worked_since = 4000.5, 120.0, 5e9
+    legacy = StoryTask(story_key="1-2-logout", epic=1, phase=Phase.DONE)
+    _make_run_with_tokens(project, {"1-1-login": timed, "1-2-logout": legacy}, weight=0.1)
+
+    doc = _status_json(project, capsys)
+    entry_timed, entry_legacy = doc["tasks"]
+    assert (entry_timed["worked_s"], entry_timed["restart_worked_s"]) == (4000.5, 120.0)
+    assert entry_timed["worked_since"] == 5e9
+    for name in ("worked_s", "restart_worked_s", "worked_since"):
+        assert name in entry_legacy and entry_legacy[name] is None
+
+
+def test_status_text_shows_worked_time_beside_tokens(project, capsys):
+    """The text status prints the banked worked time in the TUI cell's format,
+    and nothing for a task whose time was never tracked."""
+    from bmad_loop.model import Phase, StoryTask
+
+    timed = StoryTask(story_key="1-1-login", epic=1, phase=Phase.DONE)
+    timed.worked_s, timed.restart_worked_s = 43445.0, 723.0
+    legacy = StoryTask(story_key="1-2-logout", epic=1, phase=Phase.DONE)
+    _make_run_with_tokens(project, {"1-1-login": timed, "1-2-logout": legacy}, weight=0.1)
+
+    assert cli.main(["status", "--project", str(project.project)]) == 0
+    rows = {line.split()[0]: line for line in capsys.readouterr().out.splitlines() if "×" in line}
+    assert " worked 12:04:05 (12:03)" in rows["1-1-login"]
+    assert "worked" not in rows["1-2-logout"]
+
+
 def test_status_text_names_the_preserve_ref_beside_the_reason(project, capsys):
     from bmad_loop.model import Phase, StoryTask
 
@@ -20336,6 +20374,185 @@ def test_validate_never_imports_a_plugin_python_module(project, capsys, monkeypa
     assert (rc, err) == (0, "")
     [finding] = _plugin_findings(json.loads(out))
     assert "evil" in finding["detail"]["plugins"]
+
+
+TEA_ENABLED_POLICY = CLAUDE_ONLY_POLICY + '[plugins]\nenabled = ["tea"]\n'
+
+
+def _bundled_findings(doc):
+    return [f for f in doc["findings"] if f["check"] == "plugins.validate"]
+
+
+def test_validate_fails_an_enabled_bundled_plugin_whose_self_check_rejects(
+    project, capsys, monkeypatch
+):
+    """DW-650: TEA enabled with `require_tea` on (its default) and no TEA install
+    used to pass validate and fail only at `Engine.__init__` → `registry.validate`.
+    Validate now runs the bundled plugin's `validate_project` against the BMAD
+    project, and the rejection is the run's own message. Ablation: drop the
+    `_validate_bundled_plugins` call in `cmd_validate` and rc goes 0 with no
+    `plugins.validate` row."""
+    _make_validate_pass(project, monkeypatch, capsys, policy=TEA_ENABLED_POLICY)
+
+    doc = machine_json(["validate", "--project", str(project.project), "--json"], capsys, rc=1)
+    [finding] = _bundled_findings(doc)
+    assert finding["severity"] == "problem"
+    assert finding["detail"] == {"plugin": "tea"}
+    assert finding["message"].startswith("plugin 'tea': the Test Architect Enterprise (TEA)")
+    assert "not installed in this project" in finding["message"]
+    assert doc["counts"]["problem"] == 1  # the self-check alone fails the pass
+
+    rc = cli.main(["validate", "--project", str(project.project)])
+    _out, err = capsys.readouterr()
+    assert rc == 1
+    assert "FAIL: plugin 'tea': the Test Architect Enterprise (TEA)" in err
+
+
+def test_validate_passes_an_enabled_bundled_plugin_whose_self_check_accepts(
+    project, capsys, monkeypatch
+):
+    """The installed leg: the same policy with TEA's legacy config present passes,
+    and the ok row names the plugin it validated — so the row is not a vacuous ok
+    from a selection that picked nothing. Ablation: invert the `name in enabled`
+    filter and `tea` drops out of `detail.plugins`."""
+    _make_validate_pass(project, monkeypatch, capsys, policy=TEA_ENABLED_POLICY)
+    cfg = project.project / "_bmad" / "tea" / "config.yaml"
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text("test_artifacts: '{project-root}/_bmad-output/test-artifacts'\n")
+    git(project.project, "add", "-A")
+    git(project.project, "commit", "-q", "--allow-empty", "-m", "install tea")
+
+    doc = machine_json(["validate", "--project", str(project.project), "--json"], capsys)
+    [finding] = _bundled_findings(doc)
+    assert finding["severity"] == "ok"
+    assert finding["detail"] == {"plugins": ["tea"]}
+
+
+def test_validate_reports_no_bundled_plugin_when_none_is_enabled(project, capsys, monkeypatch):
+    """Nothing in `[plugins] enabled`: an ok row with an empty list, and no bundled
+    module is constructed (an un-enabled builtin is inert in a run too)."""
+    _make_validate_pass(project, monkeypatch, capsys)
+    from bmad_loop.plugins import registry as registry_mod
+
+    def boom(*_a, **_kw):
+        raise AssertionError("constructed an un-enabled bundled plugin")
+
+    monkeypatch.setattr(registry_mod, "bundled_plugin_instance", boom)
+    doc = machine_json(["validate", "--project", str(project.project), "--json"], capsys)
+    [finding] = _bundled_findings(doc)
+    assert (finding["severity"], finding["detail"]) == ("ok", {"plugins": []})
+
+
+def test_validate_skips_the_bundled_self_check_when_the_policy_failed(project, capsys, monkeypatch):
+    """A policy that failed to load already failed `policy`; there is nothing to
+    hand a plugin, so no `plugins.validate` row is emitted."""
+    _make_validate_pass(project, monkeypatch, capsys)
+    _write_policy(project.project, "[adapter\n")
+    git(project.project, "add", "-A")
+    git(project.project, "commit", "-q", "--allow-empty", "-m", "break policy")
+
+    doc = machine_json(["validate", "--project", str(project.project), "--json"], capsys, rc=1)
+    assert any(f["check"] == "policy" and f["severity"] == "problem" for f in doc["findings"])
+    assert _bundled_findings(doc) == []
+
+
+def test_validate_names_the_plugin_when_a_self_check_raises_a_non_plugin_error(
+    project, capsys, monkeypatch
+):
+    """A `PluginError` names its plugin itself; any other exception the self-check
+    raises (an empty-message one included) still aborts a run, so validate fails
+    it with the plugin name and the exception type instead of a bare `FAIL: `.
+    Ablation: report `str(e)` for every exception and the text line loses both."""
+    _make_validate_pass(project, monkeypatch, capsys, policy=TEA_ENABLED_POLICY)
+    from bmad_loop.plugins import Plugin
+    from bmad_loop.plugins import registry as registry_mod
+
+    class Crashing(Plugin):
+        def validate_project(self, policy, project):
+            raise KeyError()
+
+    monkeypatch.setattr(
+        registry_mod, "_instantiate", lambda manifest, settings, _tree: Crashing(manifest, settings)
+    )
+
+    doc = machine_json(["validate", "--project", str(project.project), "--json"], capsys, rc=1)
+    [finding] = _bundled_findings(doc)
+    assert finding["severity"] == "problem" and finding["detail"] == {"plugin": "tea"}
+    assert finding["message"] == 'plugin "tea" self-check raised KeyError: '
+
+    assert cli.main(["validate", "--project", str(project.project)]) == 1
+    assert 'FAIL: plugin "tea" self-check raised KeyError: ' in capsys.readouterr().err
+
+
+def test_validate_warns_when_an_enabled_bundled_plugin_fails_to_construct(
+    project, capsys, monkeypatch
+):
+    """`PluginRegistry.build` isolates a construct failure (plugin disabled, run
+    continues), so validate warns rather than failing where a run would not.
+    Ablation: report the construct failure with `report.fail` and rc goes 1."""
+    _make_validate_pass(project, monkeypatch, capsys, policy=TEA_ENABLED_POLICY)
+    from bmad_loop.plugins import registry as registry_mod
+
+    def broken(*_a, **_kw):
+        raise ImportError("broken bundled module")
+
+    monkeypatch.setattr(registry_mod, "_instantiate", broken)
+    doc = machine_json(["validate", "--project", str(project.project), "--json"], capsys)
+    warn, ok = _bundled_findings(doc)
+    assert warn["severity"] == "warning" and warn["detail"] == {"plugin": "tea"}
+    assert "ImportError: broken bundled module" in warn["message"]
+    assert (ok["severity"], ok["detail"]) == ("ok", {"plugins": []})
+
+
+def test_validate_never_imports_a_project_plugin_overriding_a_bundled_one(
+    project, capsys, monkeypatch, tmp_path
+):
+    """A project plugin named `tea` overrides the builtin in discovery, so the run
+    loads it — and validate must import neither it (project code) nor its builtin
+    twin (not what the run loads). Enabled and granted, the one state a registry
+    build would exec it. Ablation: remove both source gates (the cli selection
+    filter and `bundled_plugin_instance`'s refusal) and the marker appears."""
+    from conftest import grant_plugin
+
+    marker = tmp_path / "IMPORTED"
+    module = (
+        f"from pathlib import Path\nPath({str(marker)!r}).write_text('yes')\n"
+        "raise RuntimeError('imported')\n"
+    )
+    _validate_with_plugin(
+        project,
+        monkeypatch,
+        capsys,
+        "tea",
+        '[plugin]\nname = "tea"\napi_version = 1\n[python]\nmodule = "hooks.py"\nclass = "P"\n',
+        files={"hooks.py": module},
+        policy=TEA_ENABLED_POLICY,
+    )
+    grant_plugin(project.project, "tea", store_project=project.project)
+
+    rc = cli.main(["validate", "--project", str(project.project), "--json"])
+    out, err = capsys.readouterr()
+    assert not marker.exists()
+    assert (rc, err) == (0, "")
+    [finding] = _bundled_findings(json.loads(out))
+    assert (finding["severity"], finding["detail"]) == ("ok", {"plugins": []})
+
+
+def test_bundled_plugin_instance_refuses_a_non_bundled_manifest(tmp_path):
+    """The import chokepoint's own gate, independent of any caller's selection:
+    a project manifest — even one with a `[python]` table — is refused before its
+    module is touched, and so is a bundled manifest with no `[python]` table."""
+    from dataclasses import replace
+
+    from bmad_loop.plugins import PluginError, load_plugins
+    from bmad_loop.plugins.registry import bundled_plugin_instance
+
+    tea = load_plugins(None)["tea"]
+    assert tea.source == "builtin" and tea.python is not None
+    with pytest.raises(PluginError, match="only a bundled"):
+        bundled_plugin_instance(replace(tea, source="project", scripts_dir=str(tmp_path)), None)
+    with pytest.raises(PluginError, match="only a bundled"):
+        bundled_plugin_instance(replace(tea, python=None), None)
 
 
 def test_validate_json_reports_an_unlistable_plugins_dir(project, capsys, monkeypatch):

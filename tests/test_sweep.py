@@ -21,6 +21,7 @@ from conftest import (
     UNRESOLVABLE,
     _file_exists_cmd,
     _spec_baseline,
+    assert_work_clock_invariants,
     attach_profile,
     bundle_dev_effect,
     bundle_dev_escalates,
@@ -4127,6 +4128,7 @@ def test_resume_dev_verify_bundle_replays_accepted_sync_before_review(project, m
     accepted = saved.accepted_dev_session_index
     assert accepted is not None and saved.sessions[accepted].role == "dev"
     assert saved.pre_harvest_ledger_captured is False
+    assert_work_clock_invariants(load_state(engine.run_dir))
 
 
 def test_isolation_flip_resumes_accepted_bundle_in_mount_and_integrates(project, monkeypatch):
@@ -8878,6 +8880,7 @@ def _run_to_dev_escalation(project, policy=None):
     assert task.phase == Phase.ESCALATED
     assert task.spec_file  # latched by _record_dev_spec on the dev escalation
     assert ledger_entries(project)["DW-1"].open  # blocked spec not synced done
+    assert_work_clock_invariants(load_state(engine.run_dir))
     return engine
 
 
@@ -23062,6 +23065,7 @@ def test_pending_migration_can_validate_an_already_canonical_operator_repair(pro
     assert len(adapter.sessions) == 1 and "--migrate" not in adapter.sessions[0].prompt
     assert len(_records(engine, "migrate-empty-manifest")) == 1
     assert _records(engine, "sweep-migrated") == []
+    assert_work_clock_invariants(load_state(engine.run_dir))
 
 
 @needs_dir_fd_recovery
@@ -23231,7 +23235,11 @@ def test_marked_triage_running_ignores_stale_accepted_rewrite(project, monkeypat
 # builder does not: the dispatched migrate session's own bookkeeping (its
 # `sessions` row and `tokens`) and the crash markers. No recovery route reads
 # them; the parity row below pins that every other task field matches.
-_COMMITTING_DISPATCH_ONLY_FIELDS = frozenset({"sessions", "tokens"})
+# The worked-time clock is dispatch bookkeeping too: the real route drove the
+# migration (its clock opened), the direct builder never did.
+_COMMITTING_DISPATCH_ONLY_FIELDS = frozenset(
+    {"sessions", "tokens", "worked_s", "restart_worked_s", "worked_since"}
+)
 
 # A record nested past the parser's depth. Python 3.11's json raises
 # RecursionError on it (so the reader reports it malformed); 3.12+ parses it and
@@ -40925,3 +40933,329 @@ def test_inplace_bundle_defer_commits_the_reopened_ledger(project):
     assert row["story_key"] == "dw-fix"
     assert row["commit"] == git(project.project, "rev-parse", "HEAD")
     assert _ledger_commit_rows(engine, "engine-ledger-commit-failed") == []
+
+
+# --- worked-time clock: sweep legs and bundles ----------------------------------
+#
+# Driven through `engine._wall_now` (the conftest `wall` fixture), never slept.
+
+
+def _ticking_effect(effect, wall, seconds: float):
+    def run(spec):
+        wall.tick(seconds)
+        return effect(spec)
+
+    return run
+
+
+def _clock_of(task: StoryTask) -> tuple[float | None, float | None, float | None]:
+    return task.worked_s, task.restart_worked_s, task.worked_since
+
+
+_REVIEWED = dict(
+    gates=GatesPolicy(mode="none"),
+    notify=QUIET,
+    review=ReviewPolicy(enabled=True, trigger="always"),
+    dev=DevPolicy(skill="bmad-dev-auto"),
+    scm=ScmPolicy(rollback_on_failure=True),
+)
+
+
+def _one_bundle_sweep_with_idle_gaps(project, wall):
+    """A one-bundle sweep whose triage takes 10 s and whose bundle takes 150 s
+    (dev 100 + review 50), with 1000 s of engine time after each leg's end hook:
+    a leg's clock must stop at its own terminal save, before that gap."""
+    write_ledger(project, {"DW-1": "open"})
+    plan = triage_result(
+        ["DW-1"], bundles=[{"name": "fix", "dw_ids": ["DW-1"], "intent": "resolve DW-1"}]
+    )
+    engine, _ = make_sweep(
+        project,
+        [
+            _ticking_effect(triage_effect(plan), wall, 10),
+            _ticking_effect(bundle_dev_effect(project, "fix", ["DW-1"]), wall, 100),
+            _ticking_effect(bundle_review_effect(project, "fix"), wall, 50),
+        ],
+        policy=Policy(**_REVIEWED),
+    )
+    emit = engine._emit
+
+    def slow_hooks(name, *args, **kwargs):
+        result = emit(name, *args, **kwargs)
+        if name in ("post_triage", "post_bundle"):
+            wall.tick(1000)
+        return result
+
+    engine._emit = slow_hooks
+    summary = engine.run()
+    assert not summary.crashed and not summary.paused
+    state = load_state(engine.run_dir)
+    assert_work_clock_invariants(state)
+    return state
+
+
+def test_sweep_bundle_clock_closes_at_bundle_end(project, wall):
+    """A bundle's clock opens at `bundle-start` with a fresh restart figure and
+    closes at the save that makes it DONE: the 1000 s after `post_bundle` is not
+    the bundle's. ABLATION: drop the `_work_clock_open` in `_run_bundle` and the
+    bundle stays untracked (None)."""
+    state = _one_bundle_sweep_with_idle_gaps(project, wall)
+    assert state.tasks["dw-fix"].phase == Phase.DONE
+    assert _clock_of(state.tasks["dw-fix"]) == (150.0, 150.0, None)
+
+
+def test_sweep_triage_leg_clock_closes_at_triage_result(project, wall):
+    """The triage leg opens its clock before its session and closes it at the DONE
+    save `_accept_triage_plan` makes ahead of `sweep-triage-result`: the hook gap
+    after it is not triage time. ABLATION: drop the `_work_clock_open` in
+    `_ensure_triage` and the triage task stays untracked (None)."""
+    state = _one_bundle_sweep_with_idle_gaps(project, wall)
+    assert state.tasks["sweep-triage"].phase == Phase.DONE
+    assert _clock_of(state.tasks["sweep-triage"]) == (10.0, 10.0, None)
+
+
+def test_sweep_accepted_dev_continuation_does_not_restart_clock(project, wall, monkeypatch):
+    """`_recover_inflight_bundle`'s accepted DEV_VERIFY continuation journals
+    `resume-restart` but keeps the dev result and carries the attempt on, so the
+    resume re-opens the clock WITHOUT zeroing `restart_worked_s`: both figures keep
+    the crashed process's 100 s of dev and add the 50 s review. ABLATION: open
+    with restart=True there and `restart_worked_s` drops to 50."""
+    write_ledger(project, {"DW-1": "open"})
+    plan = triage_result(
+        ["DW-1"], bundles=[{"name": "fix", "dw_ids": ["DW-1"], "intent": "resolve DW-1"}]
+    )
+    engine, _ = make_sweep(
+        project,
+        [
+            triage_effect(plan),
+            _ticking_effect(
+                bundle_dev_effect(project, "fix", ["DW-1"], mark_ledger=False), wall, 100
+            ),
+        ],
+        policy=Policy(**_REVIEWED),
+    )
+
+    def crash_before_accepted_sync(task, result_json):
+        raise RuntimeError("host died before accepted sync")
+
+    monkeypatch.setattr(engine, "_post_dev_accepted_sync", crash_before_accepted_sync)
+    assert engine.run().crashed
+    crashed = load_state(engine.run_dir).tasks["dw-fix"]
+    assert crashed.phase == Phase.DEV_VERIFY
+    assert _clock_of(crashed) == (100.0, 100.0, None)
+
+    resumed, _ = resume_sweep(
+        project, engine, [_ticking_effect(bundle_review_effect(project, "fix"), wall, 50)]
+    )
+    summary = resumed.run()
+
+    assert not summary.crashed and not summary.paused
+    assert "resume-restart" in [e["kind"] for e in resumed.journal.entries()]
+    state = load_state(engine.run_dir)
+    assert state.tasks["dw-fix"].phase == Phase.DONE
+    assert _clock_of(state.tasks["dw-fix"]) == (150.0, 150.0, None)
+    assert_work_clock_invariants(state)
+
+
+def test_sweep_migrate_empty_manifest_closes_clock(project, wall, monkeypatch):
+    """DW-440's empty-manifest no-op still drives the migrate task, so its clock
+    opens on entry and closes at the DONE save `_complete_empty_migration` makes
+    (ahead of `migrate-empty-manifest`), not at run end. ABLATION: drop the
+    resumed-task `_work_clock_open` at the top of `_ensure_migration` and the task
+    stays untracked (None)."""
+    write_legacy_ledger(project, migrated_ledger())
+    plan = triage_result(["DW-2"], skip=[{"id": "DW-2", "reason": "not this cycle"}])
+    engine, _ = make_sweep(project, [triage_effect(plan)])
+    engine.state.tasks["sweep-migrate"] = StoryTask(story_key="sweep-migrate", epic=0)
+    refuse_dirty = engine._refuse_dirty_migration_input
+    retire = engine._retire_migration_records
+
+    def slow_guard(task):
+        wall.tick(5)
+        return refuse_dirty(task)
+
+    def slow_retire():
+        wall.tick(1000)
+        return retire()
+
+    monkeypatch.setattr(engine, "_refuse_dirty_migration_input", slow_guard)
+    monkeypatch.setattr(engine, "_retire_migration_records", slow_retire)
+    summary = engine.run()
+
+    assert not summary.crashed and not summary.paused
+    assert len(_records(engine, "migrate-empty-manifest")) == 1
+    state = load_state(engine.run_dir)
+    assert state.tasks["sweep-migrate"].phase == Phase.DONE
+    assert _clock_of(state.tasks["sweep-migrate"]) == (5.0, 5.0, None)
+    assert_work_clock_invariants(state)
+
+
+def _seed_migrate_clock(run_dir) -> None:
+    """Persist earlier legs' totals on the closed migrate task: 100 s worked in
+    all, 40 s of it since the work last started over."""
+    state = load_state(run_dir)
+    task = state.tasks["sweep-migrate"]
+    task.worked_s, task.restart_worked_s, task.worked_since = 100.0, 40.0, None
+    save_state(run_dir, state)
+
+
+@pytest.mark.parametrize("escalated_save", [False, True], ids=["entry-open", "entry-closed"])
+def test_sweep_migrate_escalation_restart_zeroes_restart_clock(
+    project, wall, monkeypatch, escalated_save
+):
+    """DW-654: resuming an ESCALATED migration opens its clock on entry without a
+    restart, and the new dispatch re-opens it WITH one, so `restart_worked_s`
+    counts only the re-dispatched attempt (20 s) while `worked_s` keeps the
+    escalated attempts. `entry-closed` makes the restart arm save while the task
+    is still ESCALATED, which closes the entry's clock (terminal at `_save`), so
+    the dispatch must re-open it, not only restart it. ABLATION: drop the
+    `if resumed:` re-open in `_ensure_migration` and `restart_worked_s` is never
+    zeroed (68 s, entry-open) or the session goes uncounted (entry-closed); pass
+    `restart=False` there and it is never zeroed in either case (68 / 63 s); swap
+    it for `_work_clock_restart` and entry-closed still loses the session."""
+    write_legacy_ledger(project, LEGACY_LEDGER)
+    bad = migrate_effect(project, LEGACY_LEDGER, [])
+    engine, _ = make_sweep(project, [bad, bad])
+    assert engine.run().paused
+    assert load_state(engine.run_dir).tasks["sweep-migrate"].phase == Phase.ESCALATED
+    _seed_migrate_clock(engine.run_dir)
+    good = migrate_effect(project, migrated_ledger(), _valid_migration_mapping())
+    slow_migrate = _ticking_effect(good, wall, 20)
+    plan = triage_result(["DW-2"], skip=[{"id": "DW-2", "reason": "moot"}])
+    resumed, _ = resume_sweep(project, engine, [slow_migrate, triage_effect(plan)])
+    snapshot_plan = resumed._escalated_snapshot_plan
+    refuse_dirty = resumed._refuse_dirty_migration_input
+
+    def slow_snapshot_plan(task):
+        assert task.phase == Phase.ESCALATED
+        wall.tick(3)
+        if escalated_save:
+            resumed._save()
+        return snapshot_plan(task)
+
+    def slow_guard(task):
+        wall.tick(5)
+        return refuse_dirty(task)
+
+    monkeypatch.setattr(resumed, "_escalated_snapshot_plan", slow_snapshot_plan)
+    monkeypatch.setattr(resumed, "_refuse_dirty_migration_input", slow_guard)
+    summary = resumed.run()
+
+    assert not summary.paused and not summary.crashed
+    state = load_state(resumed.run_dir)
+    assert state.tasks["sweep-migrate"].phase == Phase.DONE
+    # entry-open banks the 3 + 5 s before dispatch into `worked_s`; entry-closed
+    # banks the 3 s up to the ESCALATED save and leaves the closed 5 s out.
+    worked = 123.0 if escalated_save else 128.0
+    assert _clock_of(state.tasks["sweep-migrate"]) == (worked, 20.0, None)
+    assert_work_clock_invariants(state)
+
+
+def _resume_commit_tail_with_clock(project, engine, monkeypatch, wall):
+    """Resume a migration whose commit tail is outstanding, with seeded prior
+    totals and a commit tail that takes 30 s; returns the resumed engine."""
+    _seed_migrate_clock(engine.run_dir)
+    plan = triage_result(["DW-2"], skip=[{"id": "DW-2", "reason": "not this cycle"}])
+    resumed, _ = resume_sweep(project, engine, [triage_effect(plan)])
+    finish = resumed._finish_migration_commit
+
+    def slow_finish(*args, **kwargs):
+        wall.tick(30)
+        return finish(*args, **kwargs)
+
+    monkeypatch.setattr(resumed, "_finish_migration_commit", slow_finish)
+    summary = resumed.run()
+    assert not summary.paused and not summary.crashed
+    assert len(_records(resumed, "sweep-migrated")) == 1
+    return resumed
+
+
+@needs_dir_fd_recovery
+def test_sweep_migrate_escalated_commit_tail_keeps_clock(project, wall, monkeypatch):
+    """DW-654: the escalated COMMITTING tail carries the accepted attempt on, so
+    `_resume_escalated_migration_commit` re-opens the clock without a restart and
+    the tail's 30 s lands on both totals. ABLATION: drop that re-open and the
+    ESCALATED task's closed clock banks nothing (100/40); pass `restart=True` and
+    `restart_worked_s` is the tail alone (30)."""
+    real_dir_fd = sweep_mod.DIR_FD_ANCHORED_WRITES
+    engine = _escalate_commit_tail_under_fallback(project, monkeypatch, landed=False)
+    monkeypatch.setattr(sweep_mod, "DIR_FD_ANCHORED_WRITES", real_dir_fd)
+
+    resumed = _resume_commit_tail_with_clock(project, engine, monkeypatch, wall)
+
+    assert _records(resumed, "resume-restart")[-1]["phase"] == str(Phase.ESCALATED)
+    state = load_state(resumed.run_dir)
+    assert state.tasks["sweep-migrate"].phase == Phase.DONE
+    assert _clock_of(state.tasks["sweep-migrate"]) == (130.0, 70.0, None)
+    assert_work_clock_invariants(state)
+
+
+@needs_dir_fd_recovery
+def test_sweep_migrate_committing_resume_keeps_clock(project, wall, monkeypatch):
+    """DW-654: a migration left COMMITTING by a failed commit resumes through
+    `_ensure_migration`'s commit-tail arm, which carries the same attempt on: only
+    the resumed-task open at its top runs (no restart), so the tail's 30 s lands
+    on both totals. ABLATION: drop that open and nothing is banked (100/40); pass
+    `restart=True` and `restart_worked_s` is the tail alone (30)."""
+    write_legacy_ledger(project, LEGACY_LEDGER)
+    engine, _ = make_sweep(
+        project, [migrate_effect(project, migrated_ledger(), _valid_migration_mapping())]
+    )
+    monkeypatch.setattr(engine, "_commit_ledger", lambda *_args, **_kwargs: "unavailable")
+    assert engine.run().crashed
+    assert load_state(engine.run_dir).tasks["sweep-migrate"].phase == Phase.COMMITTING
+
+    resumed = _resume_commit_tail_with_clock(project, engine, monkeypatch, wall)
+
+    assert _records(resumed, "resume-restart") == []
+    state = load_state(resumed.run_dir)
+    assert state.tasks["sweep-migrate"].phase == Phase.DONE
+    assert _clock_of(state.tasks["sweep-migrate"]) == (130.0, 70.0, None)
+    assert_work_clock_invariants(state)
+
+
+def test_sweep_withheld_bundle_clock_closed(project, wall, monkeypatch):
+    """A resume whose ledger is unfit withholds the in-flight bundle's recovery: it
+    stays nonterminal but is not worked, so its clock stops at the withholding, not
+    at run end. (Crash recovery normally closes it first; it is disabled here so
+    the withholding's own close is what is graded.) ABLATION: drop the close loop
+    in `_loop`'s withheld arm and the 1000 s after it is banked."""
+    write_ledger(project, {"DW-1": "done"})
+    engine, _ = make_sweep(project, [])
+    task = StoryTask(story_key="dw-fix", epic=0, dw_ids=["DW-1"], phase=Phase.DEV_RUNNING)
+    task.worked_s = task.restart_worked_s = 10.0
+    task.worked_since = wall.now
+    engine.state.tasks["dw-fix"] = task
+    monkeypatch.setattr(engine, "_recover_work_clocks", lambda: None)
+    monkeypatch.setattr(engine, "_ledger_unfit_to_publish", lambda: True)
+    clear = engine._clear_accept_baseline
+
+    def slow_clear():
+        wall.tick(1000)
+        clear()
+
+    monkeypatch.setattr(engine, "_clear_accept_baseline", slow_clear)
+    wall.tick(30)
+    engine.run()
+
+    assert len(_records(engine, "sweep-bundles-withheld")) == 1
+    state = load_state(engine.run_dir)
+    assert state.tasks["dw-fix"].phase == Phase.DEV_RUNNING
+    assert _clock_of(state.tasks["dw-fix"]) == (40.0, 40.0, None)
+    assert_work_clock_invariants(state)
+
+
+def test_sweep_stranded_bundle_clock_closed(project, wall):
+    """A bundle stranded in flight is not re-driven by the cycle, so its clock
+    stops where it is reported rather than counting the cycle's triage. ABLATION:
+    drop the close loop in `_warn_stranded_bundles` and the clock stays open."""
+    write_ledger(project, {"DW-1": "open"})
+    engine, _ = make_sweep(project, [])
+    task = StoryTask(story_key="dw-ghost", epic=0, dw_ids=["DW-1"], phase=Phase.DEV_RUNNING)
+    engine.state.tasks["dw-ghost"] = task
+    engine._work_clock_open(task, restart=True)
+    wall.tick(20)
+
+    engine._warn_stranded_bundles()
+
+    assert _clock_of(task) == (20.0, 20.0, None)

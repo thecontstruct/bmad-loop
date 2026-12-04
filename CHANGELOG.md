@@ -23,6 +23,19 @@ breaking changes may land in a minor release.
   relay drops them, so no token usage is recorded and `session_budget_mode` is inert. Supported and E2E-verified on
   cursor-agent 2026.09.02: `probe-adapter cursor --probe` captured both events with 0
   warnings, and a one-story dev loop completed with a real commit.
+- Run enabled bundled plugins' project self-check in `bmad-loop validate`
+  (`plugins.validate`), so TEA enabled with `require_tea` on but not installed fails
+  validate rather than the run's start. Project plugins' modules are still never imported.
+- Give in-process plugins a tickets-mode unit's ticket as `ctx.ticket`, a frozen
+  `TicketView` (`ref`, `id`, `epic_slug`, `epic_id`), never the persisted ticket record.
+- Give declarative plugin hooks the unit fields in-process hooks read
+  (`BMAD_LOOP_PROJECT_DIR`, `BMAD_LOOP_SPEC_FILE`, `BMAD_LOOP_TICKET_REF`,
+  `BMAD_LOOP_INITIATIVE`, `BMAD_LOOP_SWEEP_BUNDLE`, `BMAD_LOOP_GATE_STARTED_AT`) and a
+  `notes` list in their stdout JSON, journalled as `plugin-note`; a malformed note is
+  journalled as `plugin-note-invalid` and never vetoes.
+- Record each task's worked time in `state.json`, in total and since its last restart,
+  leaving out pauses, usage-limit waits and parked prompts; show it in the TUI task
+  table's `time` column, `bmad-loop status` and `status --json`.
 - Add the experimental `tickets` work source for BMAD v7 initiative ticket trees
   (`[stories] source = "tickets"`): dispatch `bmad-build-auto ticket <ref>` in initiative
   build order, verify each plan at `built`, and mark it `done` through `tickets.py mark`
@@ -172,6 +185,8 @@ breaking changes may land in a minor release.
 
 ### Changed
 
+- Leave a bus-owned `BMAD_LOOP_*` declarative-hook variable with no value unset in the
+  hook env, rather than inherited from the orchestrator's environment.
 - Name the project hook config in `validate`'s `hooks.registered` problem and
   `probe-adapter`'s unregistered-hooks next step, and state the contract: only the
   project config is read, where `bmad-loop init` registers the relay; a user- or
@@ -395,6 +410,10 @@ breaking changes may land in a minor release.
   not a JSON object, or malformed handlers for a declared event) as a config fault with a
   next step to fix it, instead of an unregistered relay blamed on user- or local-scope
   settings. `validate` also reports a non-object config as `hooks.config-parse`.
+- Read a declarative plugin hook's JSON from stdout only, so a line on stderr no longer
+  hides its `notes`, `shared`, `mutate` or `veto`. Journal a last stdout line shaped
+  `{...}` that fails to parse as `plugin-hook-json-invalid` instead of dropping it
+  silently.
 
 ### Security
 
