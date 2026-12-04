@@ -1166,6 +1166,13 @@ JOURNAL_BENIGN_FIELDS = frozenset(
         # `session-end` / `workflow-end` (DW-396): the seconds the session sat in a
         # usage-limit quota wait with its timeout frozen — a measured float.
         "quota_wait_s",
+        # `session-end` / `workflow-end` (#855): the seconds the session sat parked
+        # on a human prompt (session-parked to session-unparked) — a measured float.
+        "parked_wait_s",
+        # `session-end`: the task's worked-time clock as banked at session end —
+        # cumulative and since the last restart, measured floats.
+        "worked_s",
+        "restart_worked_s",
         # `session-end` / `workflow-end` (#610): the usage limit's reset parsed
         # from the same pane line — ISO-8601, or the raw clause text.
         "usage_limit_resets",
@@ -1375,6 +1382,9 @@ JOURNAL_SPLAT_FIELDS = {
             "parked_evidence",
             "usage_limited",
             "quota_wait_s",
+            "parked_wait_s",
+            "worked_s",
+            "restart_worked_s",
             "usage_limit_resets",
             "usage_limit_class",
             "models",
@@ -1865,6 +1875,14 @@ JOURNAL_KINDS = frozenset(
         # #1002. The same gate running its commands instead: `decline` names why,
         # `detail` carries a fingerprint fault's text.
         "verify-reuse-declined",
+        # Crash recovery found a worked-time clock a dead engine left open and no
+        # sign of life (pre-resume journal `ts`, session heartbeat) to bank it to:
+        # the open stretch is discarded. Carries only `story_key` (routed).
+        "work-clock-discarded",
+        # An abort unwound a session (no `SessionResult` carries its waits) and the
+        # journal its wait spans live in could not be read: the waits stay in the
+        # worked time. Carries only `story_key` (routed).
+        "work-clock-waits-unread",
         "workflow-end",
         "workflow-start",
         # engine.py + runs.py (runs.py's writer is the constructor-inline spelling)
@@ -1890,11 +1908,20 @@ JOURNAL_KINDS = frozenset(
         # DW-353: a declarative hook whose tree a hard stop request killed — neither
         # an error nor a veto; carries only `plugin` and `stage`.
         "plugin-hook-interrupted",
+        # DW-656: a declarative hook's last stdout line shaped `{...}` that fails to
+        # decode — the payload is ignored, never a veto; carries `plugin`, `stage`
+        # and the free-text decode `error`.
+        "plugin-hook-json-invalid",
         # plugins/bus.py + plugins/registry.py
         "plugin-error",
-        # plugins/bus.py: an in-process plugin's `ctx.note(code, detail)` (#1065);
-        # carries `plugin`, `stage`, the token `code` and the free-text `detail`.
+        # plugins/bus.py: a plugin's `ctx.note(code, detail)` (#1065), or a
+        # declarative hook's stdout `notes` entry fed through it (DW-649); carries
+        # `plugin`, `stage`, the token `code` and the free-text `detail`.
         "plugin-note",
+        # plugins/bus.py: a malformed declarative stdout `notes` value or entry
+        # (DW-649) — never a veto; carries `plugin`, `stage` and the free-text
+        # `error` naming the index and the fault.
+        "plugin-note-invalid",
         # plugins/loader.py
         "plugin-skipped",
         # plugins/registry.py

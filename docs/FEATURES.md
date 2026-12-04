@@ -458,7 +458,7 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
 - **Description:** A bundled, opt-in plugin for Unity projects. It lets dev and sweep sessions drive a live Unity Editor through an Editor MCP (IvanMurzak or CoplayDev).
 - **Properties:**
   - The plugin is inert unless `"unity"` is in `[plugins] enabled`. Until then its hooks, workflows and seeds stay off.
-  - Startup refuses `editor_mode = "shared"` unless `[scm] isolation = "none"`, and `per_worktree` unless `isolation = "worktree"`.
+  - Startup refuses `editor_mode = "shared"` unless `[scm] isolation = "none"`, and `per_worktree` unless `isolation = "worktree"`. `bmad-loop validate` reports the same rejection as a `plugins.validate` problem.
   - Before each unit, a readiness gate waits for the Editor and MCP. If they are not ready, the unit is deferred instead of started.
   - In `per_worktree` mode each worktree gets its own managed Editor. If setup fails, the unit is deferred.
   - Around a failed-attempt rollback, the plugin saves and closes open scenes on a best-effort basis. A failure never blocks the rollback.
@@ -472,7 +472,7 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
 - **Description:** A bundled, opt-in plugin that adds BMAD Test Architect (TEA) workflow sessions to every run and sweep. The steps are advisory by default; any of the three gate steps can be made blocking.
 - **Properties:**
   - The plugin is inert unless `"tea"` is in `[plugins] enabled`.
-  - With `require_tea` on (the default), a run fails at startup unless the project has a `[modules.tea]` table in BMAD's central config or a classic `_bmad/tea/config.yaml`.
+  - With `require_tea` on (the default), a run fails at startup unless the project has a `[modules.tea]` table in BMAD's central config or a classic `_bmad/tea/config.yaml`. `bmad-loop validate` reports the same rejection as a `plugins.validate` problem.
   - The plugin adds six TEA sessions: three after the dev phase and three just before every commit. Runs and sweep bundles get the same steps, and all six name the unit the same way.
   - A blocking gate reads only reports written since the unit's gate stage began: the unit's scoped report first, then a `system` report, then the classic flat files. A sweep bundle is enforced through a fresh `system` report.
   - If an enabled gate set to `<gate>_blocking = true` reads FAIL or CONCERNS, the unit pauses for review instead of committing.
@@ -524,8 +524,9 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
   - Resized pane sizes are saved per project under `[tui]` in policy.toml and restored on the next launch.
   - In tickets mode the middle pane is a tickets board, and **Request replan** goes through `tickets.py mark`.
   - A session parked on a permission prompt shows in the header with the CLI's auto-deny countdown. `Y` approves and `N` denies it only while a fresh pane capture still matches the profile's `[parked_answers]` guards.
+  - The task table's `time` column shows the worked time the engine records in `state.json`: the total, plus the time since the last restart once the two differ. It leaves out pauses, usage-limit waits and parked prompts, ticks only while the run is `running`, and reads `-` for a run recorded before worked time was kept. `status` and `status --json` report the same figures.
 - **Config:** `bmad-loop tui --low-frame-rate`, `[tui] low_frame_rate`; profile keys `auto_deny_patterns`, `[parked_answers]`
-- **Tested by:** `tests/test_tui_app.py`, `tests/test_tui_launch.py`, `tests/test_tui_settings.py`, `tests/test_tui_data.py`, `tests/test_parked_answer.py`
+- **Tested by:** `tests/test_tui_app.py`, `tests/test_tui_launch.py`, `tests/test_tui_settings.py`, `tests/test_tui_data.py`, `tests/test_parked_answer.py`, `tests/test_engine.py`, `tests/test_sweep.py`, `tests/test_cli.py`
 - **Docs:** [TUI guide](tui-guide.md), [Observer/launcher architecture](tui-guide.md#architecture-observerlauncher-never-the-engine), [TUI: tickets mode](tui-guide.md#tickets-mode), [Answering a parked permission prompt](tui-guide.md#answering-a-parked-permission-prompt), [CLI: tui](reference/cli.md#tui)
 
 ### Session and disk cleanup
