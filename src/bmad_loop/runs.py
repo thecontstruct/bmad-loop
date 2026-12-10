@@ -3815,6 +3815,36 @@ def _bundle_code_landed(task: StoryTask) -> bool:
     return not task.worktree_path or task.isolated_ledger_carried
 
 
+def _unadopted_worker_tasks(project: Path, state: RunState) -> list[StoryTask]:
+    """For :func:`held_sweep_closes`: the task each worker run of the coordinator
+    ``state`` built for a unit the coordinator has not integrated and whose own
+    placeholder records no close yet. Read-only, no lock (the worker's state is
+    never written here). A worker record naming no valid run id, or a worker
+    run dir with no ``state.json`` yet, contributes nothing: no close was
+    recorded there. Any other unreadable worker state raises
+    :class:`HeldClosesUnknownError`, never folded into "nothing held"."""
+    tasks: list[StoryTask] = []
+    for key, record in state.workers.items():
+        own = state.tasks.get(key)
+        if record.get("state") == "integrated" or (own is not None and own.bundle_closes_intended):
+            continue
+        run_id = record.get("run_id")
+        if not isinstance(run_id, str) or not is_valid_run_id(run_id):
+            continue
+        try:
+            worker = load_state(run_dir_for(project, run_id))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except Exception as e:  # any unreadable or unparseable state is "unknown"
+            raise HeldClosesUnknownError(
+                f"worker run {run_id}'s run state could not be read ({type(e).__name__}: {e})"
+            ) from e
+        task = worker.tasks.get(key)
+        if worker.worker_of == state.run_id and task is not None:
+            tasks.append(task)
+    return tasks
+
+
 def held_sweep_closes(project: Path, run_dir: Path) -> list[str]:
     """The deferred-work ids whose ledger close the sweep run at ``run_dir`` still
     holds with no code landed, in task order. An isolated v7 bundle over a shared
@@ -3826,7 +3856,8 @@ def held_sweep_closes(project: Path, run_dir: Path) -> list[str]:
     A run holds a close when all of these are true:
 
     - it is an unfinished, isolated sweep (``state.target_branch`` or the task's
-      ``worktree_path``);
+      ``worktree_path``). A sweep WORKER that finished with its bundle BUILT counts
+      as unfinished while its coordinator still needs it (:func:`worker_held`);
     - it has a task whose code has not landed (:func:`_bundle_code_landed`) with
       ``bundle_closes_intended`` set;
     - the ledger lies in the shared store (``bmadconfig.load_paths`` in the
@@ -3834,7 +3865,13 @@ def held_sweep_closes(project: Path, run_dir: Path) -> list[str]:
       :func:`live_store_topology`);
     - the ledger still shows that task's close as undoable under its note and
       operation id (``deferredwork.held_reopenable_closes``), which is exactly
-      what ``deferredwork.mark_open_many`` would reopen.
+      what ``deferredwork.mark_open_many`` would reopen. A worker's close is keyed
+      on its coordinator's run id (``state.worker_of``), as the engine writes it.
+
+    A parallel sweep's coordinator also holds the closes of its worker runs not
+    yet integrated (:func:`_unadopted_worker_tasks`): its placeholder for a
+    bundle a worker still builds carries no ``bundle_closes_intended``, so each
+    such worker's own run state is read, read-only, for the task it closed.
 
     Read-only. An absent ``state.json`` or ledger answers ``[]``: there is no
     record of a close. Any other fault raises :class:`HeldClosesUnknownError`
@@ -3849,11 +3886,11 @@ def held_sweep_closes(project: Path, run_dir: Path) -> list[str]:
         raise HeldClosesUnknownError(
             f"its run state could not be read ({type(e).__name__}: {e})"
         ) from e
-    if state.run_type != "sweep" or state.finished:
+    if state.run_type != "sweep" or (state.finished and not worker_held(run_dir)):
         return []
     candidates = [
         task
-        for task in state.tasks.values()
+        for task in [*state.tasks.values(), *_unadopted_worker_tasks(project, state)]
         if not _bundle_code_landed(task)
         and task.bundle_closes_intended
         and (state.target_branch or task.worktree_path)
@@ -3900,7 +3937,7 @@ def held_sweep_closes(project: Path, run_dir: Path) -> list[str]:
                 text,
                 task.bundle_closes_intended,
                 bundle_close_note(task.story_key),
-                bundle_close_operation_id(state.run_id, task.story_key),
+                bundle_close_operation_id(state.worker_of or state.run_id, task.story_key),
             )
         )
     return list(dict.fromkeys(held))
@@ -5993,10 +6030,17 @@ def _spec_is_inside_the_mount(task: StoryTask) -> bool:
         return True
 
 
-def redrive_base_ref(state: RunState, *, isolated_redrive: bool) -> str:
+def redrive_base_ref(
+    state: RunState, *, isolated_redrive: bool, task: StoryTask | None = None
+) -> str:
     """The ref whose committed tree the re-drive will actually read this unit's spec
     from: the run's PINNED `target_branch` when the re-drive will MOUNT, ``HEAD``
-    otherwise.
+    otherwise — and for a parallel WORKER run's ``task``, the commit its coordinator
+    pinned at dispatch (`task.dispatch_base`), since `worktree_flow.run_isolated` cuts
+    a worker's replacement worktree from that commit and not from the target branch.
+    A correction committed on the target branch is therefore not one the worker's
+    re-drive reads, and a re-arm that proved it there would resume a re-drive that
+    re-wedges.
 
     Not `HEAD` in both cases, because the isolated re-drive never reads the main
     checkout's working ref. `engine._finish_inflight` discards the escalated worktree
@@ -6016,7 +6060,8 @@ def redrive_base_ref(state: RunState, *, isolated_redrive: bool) -> str:
     re-drive will find it.
 
     `isolated_redrive` is the LIVE policy's isolation mode, injected by the caller, and
-    the task drops out of the signature entirely. It used to be inferred from
+    the task's recorded mount is never consulted (``task`` supplies only a worker's
+    dispatch base). It used to be inferred from
     `task.worktree_path` — a recorded mount — and that is the retrospective fact, not
     this one. `engine._run_story` selects on `self._isolated` OR a recorded mount, but a
     re-drive never reaches it still carrying one: the restart arm releases the mount
@@ -6043,6 +6088,8 @@ def redrive_base_ref(state: RunState, *, isolated_redrive: bool) -> str:
     root. Answering ``""`` instead would hold the resume on a per-configuration
     constant, the failure the record's narrowing exists to avoid.
     """
+    if isolated_redrive and state.worker_of and task is not None and task.dispatch_base:
+        return task.dispatch_base
     if isolated_redrive and state.target_branch:
         return state.target_branch
     return "HEAD"
@@ -6166,7 +6213,7 @@ def stories_reach_the_redrive(task: StoryTask, state: RunState, *, isolated_redr
 _UPSTREAM_ARTIFACTS = ("SPEC.md", "stories.yaml")
 
 
-def _redrive_reads_the_upstream_artifacts(state: RunState) -> bool:
+def _redrive_reads_the_upstream_artifacts(state: RunState, task: StoryTask) -> bool:
     """PROOF that the tree the re-drive re-plans from already carries this checkout's
     upstream artifacts byte-for-byte. ``False`` on every uncertainty.
 
@@ -6212,7 +6259,7 @@ def _redrive_reads_the_upstream_artifacts(state: RunState) -> bool:
     """
     base = _upstream_artifacts_folder(state)
     code_root = state.code_root
-    ref = redrive_base_ref(state, isolated_redrive=True)
+    ref = redrive_base_ref(state, isolated_redrive=True, task=task)
     for name in _UPSTREAM_ARTIFACTS:
         live = base / name
         try:
@@ -6725,7 +6772,7 @@ def _redrive_spec_status(state: RunState, task: StoryTask, *, isolated_redrive: 
     try:
         blob = verify.file_bytes_at_revision(
             state.code_root,
-            redrive_base_ref(state, isolated_redrive=isolated_redrive),
+            redrive_base_ref(state, isolated_redrive=isolated_redrive, task=task),
             raw.as_posix() if offset == "." else f"{offset}/{raw.as_posix()}",
         )
     except verify.GitError:
@@ -7367,7 +7414,7 @@ def _rearm_escalation_locked(
                 # reachable and no record is written for it at all.
                 if not stories_reach_the_redrive(
                     task, state, isolated_redrive=isolated_redrive
-                ) and not _redrive_reads_the_upstream_artifacts(state):
+                ) and not _redrive_reads_the_upstream_artifacts(state, task):
                     journal.append(
                         "rearm-upstream-write-unreachable",
                         story_key=key,

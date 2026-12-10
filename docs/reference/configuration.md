@@ -28,7 +28,7 @@ Operator overrides read by the orchestrator:
 
 Other `BMAD_LOOP_*` names are not operator settings:
 
-- Session protocol (`BMAD_LOOP_RUN_DIR`, `BMAD_LOOP_TASK_ID`, `BMAD_LOOP_EVENTS_DIR`, …) — the orchestrator sets these in each session it launches and overwrites any value you export. `BMAD_LOOP_SLOT` and `BMAD_LOOP_SLOTS` (a worker's 1-based slot and the slot count) are set in each session, `[verify]` command, `[environment]` probe and declarative plugin hook of a parallel tickets run's worker runs.
+- Session protocol (`BMAD_LOOP_RUN_DIR`, `BMAD_LOOP_TASK_ID`, `BMAD_LOOP_EVENTS_DIR`, …) — the orchestrator sets these in each session it launches and overwrites any value you export. `BMAD_LOOP_SLOT` and `BMAD_LOOP_SLOTS` (a worker's 1-based slot and the slot count) are set in each session, `[verify]` command, `[environment]` probe and declarative plugin hook of a parallel tickets run's worker runs; the parent run's candidate `[verify]` commands and probes get a reserved slot, both names set to the workers' slot count plus one.
 - Plugin hook environment (`BMAD_LOOP_STAGE`, `BMAD_LOOP_SETTING_<KEY>`, …) — see [declarative hooks](../plugin-authoring-guide.md#declarative-hooks).
 - Unity plugin (`BMAD_LOOP_UNITY_*`, `BMAD_LOOP_ENGINE_*`) — see the [Unity plugin env-var reference](../game-engine-mcp-guide.md#full-env-var-reference-unity-plugin).
 
@@ -230,8 +230,8 @@ Git isolation, branching & merge-back.
 | `branch_per` | string | `"story"` | `run` / `story` | worktree mode: one branch per story, or one shared branch per run (run forces delete-branch off so the shared branch survives) |
 | `target_branch` | string | unset — default: the branch checked out at run start |  | worktree mode: branch all units merge back into (created if missing) |
 | `merge_strategy` | string | `"merge"` | `ff` / `merge` / `squash` | worktree mode: how a unit is composed onto the latest target in its integration candidate before the target fast-forwards — ff, merge, or squash (sweep bundles merge directly) |
-| `max_parallel` | integer | `1` | ≥ 1 | tickets mode: tickets built at once, each in its own worker run and worktree, landed on the target one at a time in dispatch order · above 1 needs isolation=worktree, branch_per=story, merge_strategy merge or squash |
-| `verify_candidate` | string | `"if-moved"` | `always` / `if-moved` / `never` | worktree mode: re-run [verify] on the candidate a unit is composed into on the latest target — if-moved (unless the target is still the unit's base and the composed tree equals the unit's commit), always, or never |
+| `max_parallel` | integer | `1` | ≥ 1 | tickets mode: tickets (or a v7 sweep's bundles) built at once, each in its own worker run and worktree, landed on the target one at a time in dispatch order · above 1 needs isolation=worktree, branch_per=story, merge_strategy merge or squash · a sweep whose ledger the code repository tracks builds one bundle at a time |
+| `verify_candidate` | string | `"if-moved"` | `always` / `if-moved` / `never` | worktree mode: re-run [verify] on the candidate a unit is composed into on the latest target — if-moved (unless the target is still the unit's base and the composed tree equals the unit's commit), always, or never · a sweep bundle is composed into a pre-check candidate only when the target moved since its dispatch (always: every bundle; never: composed, not verified), then merges directly |
 | `integration_lock_timeout_min` | integer | `30` | ≥ 1 | worktree mode: minutes a run waits while another run integrates into the same repository before pausing (resume retries) |
 | `delete_branch` | boolean | `true` |  | worktree mode: delete the unit branch after a successful merge |
 | `keep_failed` | boolean | `true` |  | worktree mode: keep a failed unit's worktree + branch mounted for inspection |
@@ -242,6 +242,14 @@ Git isolation, branching & merge-back.
 | `commit_message_template` | string | unset — blank = built-in default; {story_key} / {run_id} / {story_title} substituted |  | commit message dev sessions use for a story/bundle commit when set |
 | `failed_diff_max_mb` | integer | `5` | ≥ 1 | per-file size limit for untracked files captured into a kept-failed unit's changes.patch · oversized files are skipped with a marker |
 | `failed_diff_unlimited` | boolean | `false` |  | ⚠ ON: capture failed-unit diffs with NO size limit (overrides the cap above) — may produce very large patches; a warning is logged when active |
+
+### `[parallel]`
+
+Composing units that touch the same files.
+
+| Key | Type | Default | Allowed | Description |
+| --- | --- | --- | --- | --- |
+| `shared_append` | array of strings | `[]` |  | worktree mode: project-relative files units only append to (a changelog, an index), one per line · each is composed with git's union merge in the integration candidate (both sides' lines kept, in git's union order: no guaranteed target-then-unit order); every other path still escalates a content conflict · merge and squash only: no effect under merge_strategy ff · literal paths only, no globs · a sweep bundle is covered when the target moved since its dispatch, as its pre-check candidate and direct merge both use it |
 
 ### `[cleanup]`
 

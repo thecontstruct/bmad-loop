@@ -26,6 +26,7 @@ from bmad_loop.model import (
     TokenUsage,
     VerifyOutcome,
     env_fault_site_reverifiable,
+    phase_label,
     result_mapping,
     settle_by_model,
 )
@@ -63,6 +64,14 @@ def test_run_state_sweep_options_version_round_trips_and_defaults_legacy():
     del legacy["sweep_options_digest"]
     assert RunState.from_dict(legacy).sweep_options_version == 0
     assert RunState.from_dict(legacy).sweep_options_digest == ""
+
+
+def test_run_state_sweep_ledger_store_publish_owed_round_trips_and_defaults_legacy():
+    state = _state(run_type="sweep", sweep_ledger_store_publish_owed=True)
+    assert RunState.from_dict(state.to_dict()).sweep_ledger_store_publish_owed is True
+    legacy = state.to_dict()
+    del legacy["sweep_ledger_store_publish_owed"]
+    assert RunState.from_dict(legacy).sweep_ledger_store_publish_owed is False
 
 
 def test_dispatch_seq_round_trips_and_is_omitted_when_unset():
@@ -105,6 +114,17 @@ def test_landing_phase_follows_operator_actions():
     assert task.landing_phase is Phase.AWAITING_OPERATOR
     # read off persisted state, so a resumed task reaches the same verdict
     assert StoryTask.from_dict(task.to_dict()).landing_phase is Phase.AWAITING_OPERATOR
+
+
+def test_phase_label_renames_built_only_and_keeps_the_persisted_value():
+    """DW-673: the run phase `built` reads `awaiting-merge` on screen, apart from
+    the v7 plan status `built`; every other phase shows its value. The persisted
+    value is untouched."""
+    assert phase_label(Phase.BUILT) == "awaiting-merge"
+    for phase in Phase:
+        if phase is not Phase.BUILT:
+            assert phase_label(phase) == phase.value
+    assert StoryTask(story_key="1-1-a", epic=1, phase=Phase.BUILT).to_dict()["phase"] == "built"
 
 
 def test_run_state_code_root_restamp_pending_round_trips_and_defaults_false():
@@ -224,6 +244,29 @@ def test_run_state_worker_fields_round_trip_and_default_none():
         d = state.to_dict()
         d["worker_slot"] = bad
         with pytest.raises(ValueError, match="worker slot"):
+            RunState.from_dict(d)
+
+
+def test_run_state_retro_commit_owed_round_trips_and_defaults_none():
+    """The owed epic auto-retro commit survives the state round trip, a
+    state.json from before the field existed reads None (nothing owed), and a
+    persisted value that is not an int fails loud rather than reading as unset.
+
+    Ablation: drop `"retro_commit_owed"` from `to_dict` and the round trip reads
+    back None; drop `_optional_int` on the load and the string reads back "1"."""
+    state = _state()
+    assert state.retro_commit_owed is None
+    state.retro_commit_owed = 1
+
+    back = RunState.from_dict(json.loads(json.dumps(state.to_dict())))
+    assert back.retro_commit_owed == 1
+    d = state.to_dict()
+    del d["retro_commit_owed"]
+    assert RunState.from_dict(d).retro_commit_owed is None
+    for bad in ("1", True, 1.0):
+        d = state.to_dict()
+        d["retro_commit_owed"] = bad
+        with pytest.raises(ValueError, match="retro_commit_owed"):
             RunState.from_dict(d)
 
 

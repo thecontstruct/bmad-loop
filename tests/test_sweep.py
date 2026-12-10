@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 from dataclasses import replace
@@ -33,6 +34,7 @@ from conftest import (
     fault_metadata_probe,
     fault_read_text,
     git,
+    hold_integration_lock,
     ignore_before_commit,
     install_bmad_config,
     install_build_auto_skill,
@@ -50,7 +52,9 @@ from conftest import (
     write_sprint,
 )
 
-from bmad_loop import artifact_publication, deferredwork, platform_util, runs
+from bmad_loop import artifact_publication, deferredwork, platform_util
+from bmad_loop import policy as policy_mod
+from bmad_loop import runs, runsetup
 from bmad_loop import sweep as sweep_mod
 from bmad_loop import ticketstore, verify
 from bmad_loop import worktree_flow as worktree_flow_mod
@@ -396,6 +400,64 @@ def test_validate_triage_bad_fields():
     assert "needs intent" in joined
     assert "at least 2 options" in joined
     assert "recommendation" in joined
+
+
+def _after_plan(after_a=None, after_b=None):
+    """Two bundles `fa` then `fb`; an `after` value is set on a bundle only when given
+    (a sentinel-free `...` stands for "absent")."""
+    a = {"name": "fa", "dw_ids": ["DW-1"], "intent": "first"}
+    b = {"name": "fb", "dw_ids": ["DW-2"], "intent": "second"}
+    if after_a is not ...:
+        a["after"] = after_a
+    if after_b is not ...:
+        b["after"] = after_b
+    return triage_result(["DW-1", "DW-2"], bundles=[a, b])
+
+
+def test_validate_triage_accepts_after_naming_an_earlier_bundle():
+    rj = _after_plan(after_a=..., after_b=["fa"])
+
+    plan, errors = validate_triage(rj, {"DW-1", "DW-2"})
+
+    assert errors == []
+    assert plan is not None
+    assert [(b.name, b.after) for b in plan.bundles] == [("fa", ()), ("fb", ("fa",))]
+    # `triage.json` is re-validated on every reload with `expected_open_ids=None`
+    # (`_ensure_triage`), so the field round-trips through the cached document.
+    cached, cached_errors = validate_triage(json.loads(json.dumps(rj)), None)
+    assert cached_errors == []
+    assert cached is not None and cached.bundles[1].after == ("fa",)
+
+
+@pytest.mark.parametrize(
+    ("after_a", "after_b", "expected"),
+    [
+        (..., "fa", "bundles[1]: after not a list: str"),
+        (..., None, "bundles[1]: after not a list: NoneType"),
+        (..., [7], "bundles[1] after[0] not a string: int"),
+        (
+            ...,
+            ["zzz"],
+            "bundle 'fb' after names 'zzz', which is not an earlier bundle in this plan",
+        ),
+        (..., ["fb"], "bundle 'fb' cannot be after itself"),
+        (["fb"], ..., "bundle 'fa' after names 'fb', which is not an earlier bundle in this plan"),
+        (..., ["fa", "fa"], "bundle 'fb' names 'fa' in after twice"),
+    ],
+    ids=["string", "null", "non-string-member", "unknown", "self", "later", "duplicate"],
+)
+def test_validate_triage_refuses_malformed_after(after_a, after_b, expected):
+    """Each malformed `after` refuses the plan with exactly its own error. The exact
+    message is load-bearing: an unguarded self or non-string member would still be
+    refused, by the "not an earlier bundle" check, under a different message.
+
+    ABLATION: delete each check in `validate_triage`'s `after` loop in turn (the
+    `_plan_list` shape check, non-string, self, duplicate, earlier); the matching
+    row fails, either on the message or because the plan validates."""
+    plan, errors = validate_triage(_after_plan(after_a, after_b), {"DW-1", "DW-2"})
+
+    assert plan is None
+    assert errors == [expected]
 
 
 # --------------------------------- trailing newline in an identifier (#330)
@@ -1110,6 +1172,33 @@ def test_validate_triage_truncates_overlong_bundle_name():
     assert plan is not None
     assert plan.bundles[0].name == _NORMALIZED_BUNDLE_NAME
     assert rj["bundles"][0]["name"] == _NORMALIZED_BUNDLE_NAME
+
+
+def test_validate_triage_truncates_after_alongside_overlong_bundle_name():
+    """An `after` reference to an overlong bundle name truncates the same way the
+    name does, so the reference still names its (truncated) bundle.
+
+    ABLATION: drop the `after` loop in `_normalize_bundle_names` and the reference
+    names no earlier bundle, so validation fails."""
+    rj = triage_result(
+        ["DW-1", "DW-2"],
+        bundles=[
+            {"name": _OVERLONG_BUNDLE_NAME, "dw_ids": ["DW-1"], "intent": "fix it"},
+            {
+                "name": "fb",
+                "dw_ids": ["DW-2"],
+                "intent": "then this",
+                "after": [_OVERLONG_BUNDLE_NAME],
+            },
+        ],
+    )
+
+    plan, errors = validate_triage(rj, {"DW-1", "DW-2"})
+
+    assert errors == []
+    assert plan is not None
+    assert plan.bundles[1].after == (_NORMALIZED_BUNDLE_NAME,)
+    assert rj["bundles"][1]["after"] == [_NORMALIZED_BUNDLE_NAME]
 
 
 def test_validate_triage_truncates_overlong_decision_bundle_name():
@@ -3393,6 +3482,82 @@ def test_isolated_bundle_with_a_tracked_ledger_seeds_nothing(project):
     assert "worktree-seed-skipped" not in journal_kinds(engine)
 
 
+_PARALLEL_POLICY_TOML = """\
+[gates]
+mode = "none"
+
+[notify]
+desktop = false
+file = true
+
+[scm]
+isolation = "worktree"
+branch_per = "story"
+merge_strategy = "merge"
+max_parallel = 2
+
+[stories]
+source = "tickets"
+"""
+
+
+def test_sweep_under_max_parallel_runs_one_bundle_at_a_time(project):
+    """A sweep runs one bundle at a time whatever `[scm] max_parallel` says: under
+    a valid `max_parallel = 2` policy (parsed by `policy.loads`, as a user would
+    write it), bundle `second`'s worktree is cut after bundle `first` landed, so
+    it already holds `first`'s change — a parallel fan-out, cutting both from the
+    same target, could not. No worker runs, both ledger closes land, and the
+    parallel resume guard (`parallel_source_conflict`) never refuses the sweep.
+    The sweep path has no coordinator to delete, so the ablations are structural.
+    Ablations (performed): pin every unit cut in `WorktreeFlow` to the target head
+    of the first cut (a fan-out's shared base) — `second` no longer sees
+    `first`'s change, its merge content-conflicts and the run pauses: FAILS. Drop
+    `self.state.run_type = "sweep"` in `SweepEngine` — the state reads as a
+    sprint-status story run and the guard refuses it: FAILS."""
+    write_ledger(project, {"DW-1": "open", "DW-2": "open"})
+    policy = policy_mod.loads(_PARALLEL_POLICY_TOML)
+    assert policy.scm.max_parallel == 2
+    plan = triage_result(
+        ["DW-1", "DW-2"],
+        bundles=[
+            {"name": "first", "dw_ids": ["DW-1"], "intent": "fix one"},
+            {"name": "second", "dw_ids": ["DW-2"], "intent": "fix two"},
+        ],
+    )
+    seen: dict[str, str] = {}
+    dev_first = wt_bundle_dev(project, name="first", dw_ids=("DW-1",))
+    dev_second = wt_bundle_dev(project, name="second", dw_ids=("DW-2",))
+
+    def record_then(name, effect):
+        def run(spec):
+            seen[name] = (spec.cwd / "src.txt").read_text()
+            return effect(spec)
+
+        return run
+
+    engine, adapter = make_sweep(
+        project,
+        [triage_effect(plan), record_then("first", dev_first), record_then("second", dev_second)],
+        policy=policy,
+    )
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.paused_reason
+    assert len(adapter.sessions) == 3
+    assert "change for dw-second" not in seen["first"]
+    assert "change for dw-first" in seen["second"]
+    bundles = {k: t.phase for k, t in engine.state.tasks.items() if k.startswith("dw-")}
+    assert bundles == {"dw-first": Phase.DONE, "dw-second": Phase.DONE}
+    entries = ledger_entries(project)
+    assert entries["DW-1"].status.startswith("done")
+    assert entries["DW-2"].status.startswith("done")
+    landed = (project.project / "src.txt").read_text()
+    assert "change for dw-first" in landed and "change for dw-second" in landed
+    assert engine.state.workers == {}
+    assert runsetup.parallel_source_conflict(engine.state, policy.scm) is None
+
+
 def test_isolated_bundle_carries_its_gitignored_ledger_close_to_the_main_checkout(project):
     ignored_ledger(project, {"DW-1": "open", "DW-2": "open"})
     plan = triage_result(
@@ -4029,6 +4194,100 @@ def test_sweep_happy_path(project):
     intent_path = re.findall(r"`([^`]*)`", dev_spec.prompt)[0]
     intent = Path(intent_path).read_text(encoding="utf-8")
     assert "fix both" in intent and "DW-2" in intent and "### DW-3" in intent
+
+
+def _unmet_rows(engine):
+    return [e for e in engine.journal.entries() if e["kind"] == "sweep-bundle-prerequisite-unmet"]
+
+
+def test_bundle_after_a_deferred_prerequisite_is_skipped_ids_open(project):
+    """`fb` names `fa` in `after`; `fa`'s dev session fails, so `fa` never lands and
+    `fb` is skipped with no task, no session and its entry still open.
+
+    ABLATION: drop the `unmet` gate in `_run_bundle`; `fb` dispatches a dev session
+    and the scripted adapter runs out."""
+    write_ledger(project, {"DW-1": "open", "DW-2": "open"})
+    plan = _after_plan(after_a=..., after_b=["fa"])
+    # Two failed dev attempts: the first is retried, the second defers `fa`.
+    engine, adapter = make_sweep(
+        project, [triage_effect(plan), failed_session_effect(), failed_session_effect()]
+    )
+
+    summary = engine.run()
+
+    assert not summary.crashed
+
+    assert engine.state.tasks["dw-fa"].phase == Phase.DEFERRED
+    assert "dw-fb" not in engine.state.tasks
+    rows = _unmet_rows(engine)
+    assert len(rows) == 1
+    assert (rows[0]["name"], rows[0]["dw_ids"], rows[0]["after"]) == ("fb", ["DW-2"], ["fa"])
+    assert len(adapter.sessions) == 3  # triage + fa's two dev attempts; fb never dispatched
+    assert ledger_entries(project)["DW-2"].status == "open"
+
+
+def test_bundle_after_a_landed_prerequisite_runs(project):
+    write_ledger(project, {"DW-1": "open", "DW-2": "open"})
+    plan = _after_plan(after_a=..., after_b=["fa"])
+    engine, _ = make_sweep(
+        project,
+        [
+            triage_effect(plan),
+            bundle_dev_effect(project, "fa", ["DW-1"]),
+            bundle_review_effect(project, "fa"),
+            bundle_dev_effect(project, "fb", ["DW-2"]),
+            bundle_review_effect(project, "fb"),
+        ],
+    )
+
+    summary = engine.run()
+
+    assert not summary.paused
+    assert engine.state.tasks["dw-fa"].phase == Phase.DONE
+    assert engine.state.tasks["dw-fb"].phase == Phase.DONE
+    assert _unmet_rows(engine) == []
+    entries = ledger_entries(project)
+    assert entries["DW-1"].status.startswith("done")
+    assert entries["DW-2"].status.startswith("done")
+
+
+def test_resumed_cycle_runs_a_dependent_whose_prerequisite_landed_before_the_stop(project):
+    """A graceful stop lands between `fa` (landed) and `fb` (`after: ["fa"]`). The
+    resumed cycle re-materializes the cached plan without `fa` (its id is closed,
+    `entry-not-open`), yet `fb` still runs: `fa`'s DONE task is a met prerequisite.
+
+    ABLATION (performed): seed `landed` empty in `_cycle`'s sequential loop -> FAILED
+    (`fb` journals `sweep-bundle-prerequisite-unmet` naming `fa` and never runs)."""
+    write_ledger(project, {"DW-1": "open", "DW-2": "open"})
+    run_dir = project.project / ".bmad-loop" / "runs" / "sweep-run"
+    plan = _after_plan(after_a=..., after_b=["fa"])
+    engine, _ = make_sweep(
+        project,
+        [
+            triage_effect(plan),
+            bundle_dev_effect(project, "fa", ["DW-1"]),
+            _lodge_after(bundle_review_effect(project, "fa"), run_dir),
+        ],
+    )
+    engine.run()
+    assert load_state(run_dir).stopped  # premise: stopped with fa landed, fb not started
+    assert engine.state.tasks["dw-fa"].phase == Phase.DONE
+    assert "dw-fb" not in engine.state.tasks
+
+    resumed, adapter = resume_sweep(
+        project,
+        engine,
+        [bundle_dev_effect(project, "fb", ["DW-2"]), bundle_review_effect(project, "fb")],
+    )
+    summary = resumed.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    skipped = [r for r in _records(resumed, "sweep-bundle-skipped") if r["name"] == "fa"]
+    assert skipped and skipped[-1]["reason"] == "entry-not-open"  # premise: fa dropped
+    assert _unmet_rows(resumed) == []
+    assert resumed.state.tasks["dw-fb"].phase == Phase.DONE
+    assert len(adapter.sessions) == 2
+    assert ledger_entries(project)["DW-2"].status.startswith("done")
 
 
 def test_write_intent_neutralizes_surrogates_and_keeps_the_markdown(project):
@@ -10776,6 +11035,217 @@ def test_a_publication_that_becomes_clean_announces_no_commit(project, monkeypat
     [clean] = _records(engine, "sweep-ledger-commit-clean")
     assert clean["file"] == "deferred-work.md"
     assert git(project.project, "rev-parse", "HEAD") == head
+
+
+def _lock_sweep(project, monkeypatch, isolation: Literal["none", "worktree"]):
+    """A sweep engine under `isolation` with a sub-second integration-lock wait."""
+    engine, _ = make_sweep(
+        project,
+        [],
+        policy=Policy(
+            gates=GatesPolicy(mode="none"),
+            notify=QUIET,
+            scm=ScmPolicy(isolation=isolation, rollback_on_failure=True),
+        ),
+    )
+    engine.run_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(engine._worktree_flow, "_integration_lock_timeout_s", lambda: 0.2)
+    return engine
+
+
+def _dirty_the_ledger(project) -> None:
+    ledger = project.deferred_work
+    ledger.write_text(
+        ledger.read_text(encoding="utf-8") + "\n<!-- unpublished -->\n", encoding="utf-8"
+    )
+
+
+def test_an_isolated_ledger_publish_waits_for_another_runs_integration(project, monkeypatch):
+    """S1 (DW-658): under worktree isolation the ledger commit lands in the main
+    checkout other runs merge back into, so it takes the integration lock. Held
+    elsewhere past the timeout, the run pauses naming that integration — the
+    guard's `RunPaused` passes `_commit_ledger`'s `GitError` arm untouched — with
+    HEAD unchanged and the ledger still dirty. The debt is latched and persisted
+    before the guard, so `_loop`'s top settle republishes the ledger on resume.
+
+    Ablation: drop the `_main_checkout_commit_guard()` wrap around
+    `_commit_ledger`'s `commit_paths` and this reddens — the publish commits.
+    Drop the isolated `_owe_ledger_commit()` latch ahead of it and the
+    `sweep_ledger_commit_owed` assertion reddens."""
+    write_ledger(project, {"DW-1": "open"})
+    engine = _lock_sweep(project, monkeypatch, "worktree")
+    _dirty_the_ledger(project)
+    head = rev_parse_head(project.project)
+
+    with hold_integration_lock(project), pytest.raises(RunPaused) as exc:
+        engine._commit_ledger("chore(sweep): publish", path=project.deferred_work, family="ledger")
+
+    assert exc.value.stage == PAUSE_ESCALATION
+    assert "another run is integrating" in exc.value.reason
+    assert rev_parse_head(project.project) == head
+    ledger_rel = project.deferred_work.relative_to(project.project).as_posix()
+    assert ledger_rel in verify.dirty_paths(project.project)
+    assert len(_records(engine, "integration-lock-timeout")) == 1
+    assert _records(engine, "sweep-ledger-commit") == []
+    assert _records(engine, "sweep-ledger-commit-unavailable") == []
+    assert load_state(engine.run_dir).sweep_ledger_commit_owed is True
+
+
+def test_an_isolated_ledger_publish_lands_and_clears_its_latch(project, monkeypatch):
+    """S1's control (DW-658): uncontended, an isolated dirty publish commits as
+    a non-isolated one does, and the debt it latched ahead of the guard is
+    cleared by the success arm — no false debt outlives a landed publish.
+
+    Ablation: drop the success arm's debt clear and this reddens on the latch."""
+    write_ledger(project, {"DW-1": "open"})
+    engine = _lock_sweep(project, monkeypatch, "worktree")
+    _dirty_the_ledger(project)
+
+    outcome = engine._commit_ledger(
+        "chore(sweep): publish", path=project.deferred_work, family="ledger"
+    )
+
+    assert outcome == "committed"
+    [commit] = _records(engine, "sweep-ledger-commit")
+    assert commit["commit"] == rev_parse_head(project.project)
+    assert load_state(engine.run_dir).sweep_ledger_commit_owed is False
+
+
+def test_an_isolated_migration_publish_waits_for_another_runs_integration(project, monkeypatch):
+    """S1, migration branch (DW-658): `commit_path_bound` takes the same lock as
+    `commit_paths`; held elsewhere past the timeout the run pauses with HEAD
+    unchanged — not the branch's `unavailable` degrade.
+
+    Ablation: drop the `_main_checkout_commit_guard()` wrap around
+    `_commit_ledger`'s `commit_path_bound` and this reddens — the rewrite commits."""
+    write_ledger(project, {"DW-1": "open"})
+    engine = _lock_sweep(project, monkeypatch, "worktree")
+    baseline = project.deferred_work.read_text(encoding="utf-8")
+    _dirty_the_ledger(project)
+    accepted = project.deferred_work.read_text(encoding="utf-8")
+    head = rev_parse_head(project.project)
+
+    with hold_integration_lock(project), pytest.raises(RunPaused) as exc:
+        engine._commit_ledger(
+            "chore(sweep): migrate",
+            path=project.deferred_work,
+            family="ledger",
+            accepted_text=accepted,
+            accepted_baseline_text=baseline,
+            accepted_baseline_commit=head,
+        )
+
+    assert "another run is integrating" in exc.value.reason
+    assert rev_parse_head(project.project) == head
+    assert _records(engine, "sweep-ledger-commit-unavailable") == []
+
+
+def test_an_isolated_ledger_publish_pauses_off_the_pinned_target(project, monkeypatch):
+    """Under the integration lock the publish re-reads the main checkout's branch:
+    another run's `ensure_target_branch` may have checked out its own target while
+    this one waited, and `commit_paths` commits onto whatever HEAD names. Off the
+    pinned target the run pauses (`merge-target-not-checked-out`) with the foreign
+    branch's HEAD unchanged and the debt latched for the resume's settle.
+
+    Ablation: drop the `require_target_checked_out(None)` call in
+    `WorktreeFlow.commit_guard` and this reddens — the ledger commits on
+    `elsewhere`."""
+    write_ledger(project, {"DW-1": "open"})
+    engine = _lock_sweep(project, monkeypatch, "worktree")
+    engine.state.target_branch = "main"
+    _dirty_the_ledger(project)
+    git(project.project, "checkout", "-q", "-b", "elsewhere")
+    head = rev_parse_head(project.project)
+
+    with pytest.raises(RunPaused) as exc:
+        engine._commit_ledger("chore(sweep): publish", path=project.deferred_work, family="ledger")
+
+    assert exc.value.stage == PAUSE_ESCALATION
+    assert "nothing was committed there" in exc.value.reason
+    [row] = _records(engine, "merge-target-not-checked-out")
+    assert row["target_branch"] == "main" and row["checked_out_branch"] == "elsewhere"
+    assert rev_parse_head(project.project) == head
+    ledger_rel = project.deferred_work.relative_to(project.project).as_posix()
+    assert ledger_rel in verify.dirty_paths(project.project)
+    assert _records(engine, "sweep-ledger-commit") == []
+    assert load_state(engine.run_dir).sweep_ledger_commit_owed is True
+
+
+def test_an_isolated_ledger_removed_during_the_lock_wait_is_refused(project, monkeypatch):
+    """The lock wait can be long, so the publish validates its target AGAIN once
+    the lock is held: a dirty tracked ledger the operator deletes while the run
+    waits takes the refusal arm (`target-absent`) — no commit of its deletion, the
+    debt latch kept, the ledger doubt armed — instead of `commit_paths` staging the
+    deletion and the success arm clearing the debt.
+
+    Ablation: drop the re-probe inside the guard and this reddens — the deletion
+    commits and the outcome is `committed`."""
+    write_ledger(project, {"DW-1": "open"})
+    engine = _lock_sweep(project, monkeypatch, "worktree")
+    _dirty_the_ledger(project)
+    head = rev_parse_head(project.project)
+    real_guard = engine._main_checkout_commit_guard
+
+    @contextlib.contextmanager
+    def removed_while_waiting():
+        project.deferred_work.unlink()
+        with real_guard():
+            yield
+
+    monkeypatch.setattr(engine, "_main_checkout_commit_guard", removed_while_waiting)
+
+    outcome = engine._commit_ledger(
+        "chore(sweep): publish", path=project.deferred_work, family="ledger"
+    )
+
+    assert outcome == "refused"
+    [refused] = _records(engine, "sweep-ledger-commit-refused")
+    assert refused["refuse_cause"] == "target-absent"
+    assert rev_parse_head(project.project) == head
+    assert _records(engine, "sweep-ledger-commit") == []
+    state = load_state(engine.run_dir)
+    assert state.sweep_ledger_commit_owed is True
+
+
+def test_an_isolated_clean_ledger_publish_takes_no_lock(project, monkeypatch):
+    """S2 (DW-658): a publish with nothing to commit never waits on the
+    integration lock — the lock wraps the commit alone, after `path_clean`.
+
+    Ablation: hoist the guard above `path_clean` and this reddens — the clean
+    publish pauses on the held lock."""
+    write_ledger(project, {"DW-1": "open"})
+    engine = _lock_sweep(project, monkeypatch, "worktree")
+    head = rev_parse_head(project.project)
+
+    with hold_integration_lock(project):
+        outcome = engine._commit_ledger(
+            "chore(sweep): publish", path=project.deferred_work, family="ledger"
+        )
+
+    assert outcome == "clean"
+    assert rev_parse_head(project.project) == head
+    assert _records(engine, "integration-lock-wait") == []
+
+
+def test_a_non_isolated_ledger_publish_ignores_the_integration_lock(project, monkeypatch):
+    """S3 (DW-658): a non-isolated sweep takes no integration lock — its dirty
+    ledger commits while another process holds the lock, with no wait row.
+
+    Ablation: make `_main_checkout_commit_guard` take the guard unconditionally
+    and this reddens — the publish pauses on the held lock."""
+    write_ledger(project, {"DW-1": "open"})
+    engine = _lock_sweep(project, monkeypatch, "none")
+    _dirty_the_ledger(project)
+
+    with hold_integration_lock(project):
+        outcome = engine._commit_ledger(
+            "chore(sweep): publish", path=project.deferred_work, family="ledger"
+        )
+
+    assert outcome == "committed"
+    [commit] = _records(engine, "sweep-ledger-commit")
+    assert commit["commit"] == rev_parse_head(project.project)
+    assert _records(engine, "integration-lock-wait") == []
 
 
 @pytest.mark.parametrize(
@@ -28309,13 +28779,36 @@ def test_run_bundle_skips_terminal_task_whose_dw_ids_agree(project, monkeypatch,
     _bundle_task(engine, "dw-fix", persisted)
     dispatched = _stub_run_story(engine, monkeypatch)
 
-    key = engine._run_bundle(Bundle(name="fix", dw_ids=("DW-1", "DW-2"), intent="i"), 1)
+    key = engine._run_bundle(
+        Bundle(name="fix", dw_ids=("DW-1", "DW-2"), intent="i"), 1, landed=frozenset()
+    )
 
     assert key == "dw-fix"
     assert list(engine.state.tasks) == ["dw-fix"]  # no second task minted
     assert not dispatched and not adapter.sessions
     kinds = {e["kind"] for e in engine.journal.entries()}
     assert "bundle-start" not in kinds and "sweep-bundle-key-deduped" not in kinds
+
+
+def test_settled_dependent_keeps_its_key_on_resume(project, monkeypatch):
+    """A dependent that already settled in an earlier pass reports its key whatever
+    `landed` holds, so `_cycle` keeps grading the work it did: only a bundle that
+    would START waits on its `after` names.
+
+    ABLATION: move the `unmet` gate above the `task.settled` early return in
+    `_run_bundle`; the call returns None and journals an unmet row."""
+    write_ledger(project, {"DW-1": "done 2026-06-11", "DW-2": "done 2026-06-11"})
+    engine, adapter = make_sweep(project, [])
+    _bundle_task(engine, "dw-fb", ["DW-2"])
+    dispatched = _stub_run_story(engine, monkeypatch)
+
+    key = engine._run_bundle(
+        Bundle(name="fb", dw_ids=("DW-2",), intent="i", after=("fa",)), 1, landed=frozenset()
+    )
+
+    assert key == "dw-fb"
+    assert not dispatched and not adapter.sessions
+    assert _unmet_rows(engine) == []
 
 
 def test_run_bundle_dedupes_when_a_terminal_task_holds_the_key_for_other_ids(project, monkeypatch):
@@ -28326,7 +28819,9 @@ def test_run_bundle_dedupes_when_a_terminal_task_holds_the_key_for_other_ids(pro
     _bundle_task(engine, "dw-fix", ["DW-1"])
     dispatched = _stub_run_story(engine, monkeypatch)
 
-    key = engine._run_bundle(Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 1)
+    key = engine._run_bundle(
+        Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 1, landed=frozenset()
+    )
 
     assert key == "dw-fix-2"
     assert dispatched == [engine.state.tasks["dw-fix-2"]]
@@ -28362,7 +28857,9 @@ def test_run_bundle_skips_a_deduped_key_without_re_announcing_the_rename(project
     _bundle_task(engine, "dw-fix-2", ["DW-2"])
     dispatched = _stub_run_story(engine, monkeypatch)
 
-    key = engine._run_bundle(Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 1)
+    key = engine._run_bundle(
+        Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 1, landed=frozenset()
+    )
 
     assert key == "dw-fix-2"
     assert not dispatched and not adapter.sessions
@@ -28378,7 +28875,9 @@ def test_run_bundle_dedupe_keeps_the_cycle_n_key_and_dirname_shape(project, monk
     _bundle_task(engine, "dw3-fix", ["DW-1"])
     _stub_run_story(engine, monkeypatch)
 
-    key = engine._run_bundle(Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 3)
+    key = engine._run_bundle(
+        Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 3, landed=frozenset()
+    )
 
     assert key == "dw3-fix-2"
     intent = engine.run_dir / "bundles" / "c3-fix-2" / "intent.md"
@@ -28397,7 +28896,9 @@ def test_run_bundle_leaves_a_non_terminal_task_to_the_inflight_recovery(project,
     _bundle_task(engine, "dw-fix", ["DW-1"], phase=Phase.DEV_RUNNING)
     dispatched = _stub_run_story(engine, monkeypatch)
 
-    key = engine._run_bundle(Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 1)
+    key = engine._run_bundle(
+        Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 1, landed=frozenset()
+    )
 
     assert key == "dw-fix" and "dw-fix-2" not in engine.state.tasks
     assert dispatched == [engine.state.tasks["dw-fix"]]
@@ -28428,7 +28929,9 @@ def test_run_bundle_adopts_the_bundle_dw_ids_onto_a_reset_inflight_task(project,
 
     monkeypatch.setattr(engine, "_write_intent", assert_adopted_before_write)
 
-    key = engine._run_bundle(Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 1)
+    key = engine._run_bundle(
+        Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 1, landed=frozenset()
+    )
 
     task = engine.state.tasks["dw-fix"]
     assert key == "dw-fix" and list(engine.state.tasks) == ["dw-fix"]
@@ -28468,7 +28971,9 @@ def test_run_bundle_adopts_silently_when_the_reset_task_already_agrees(
     _bundle_task(engine, "dw-fix", persisted, phase=Phase.DEV_RUNNING)
     dispatched = _stub_run_story(engine, monkeypatch)
 
-    key = engine._run_bundle(Bundle(name="fix", dw_ids=("DW-1", "DW-2"), intent="again"), 1)
+    key = engine._run_bundle(
+        Bundle(name="fix", dw_ids=("DW-1", "DW-2"), intent="again"), 1, landed=frozenset()
+    )
 
     assert key == "dw-fix" and dispatched == [engine.state.tasks["dw-fix"]]
     # the bundle's OWN order, so the task agrees with the document written beside it
@@ -28498,7 +29003,9 @@ def test_run_bundle_adopts_onto_a_reset_task_with_no_persisted_dw_ids(project, m
     _bundle_task(engine, "dw-fix", [], phase=Phase.DEV_RUNNING)
     dispatched = _stub_run_story(engine, monkeypatch)
 
-    key = engine._run_bundle(Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 1)
+    key = engine._run_bundle(
+        Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 1, landed=frozenset()
+    )
 
     assert key == "dw-fix" and dispatched == [engine.state.tasks["dw-fix"]]
     assert engine.state.tasks["dw-fix"].dw_ids == ["DW-2"]
@@ -28525,7 +29032,9 @@ def test_run_bundle_adopts_nothing_when_recovery_finished_the_bundle(project, mo
     finalized: list[str] = []
     monkeypatch.setattr(engine, "_finalize_commit_phase", lambda t: finalized.append(t.story_key))
 
-    key = engine._run_bundle(Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 1)
+    key = engine._run_bundle(
+        Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 1, landed=frozenset()
+    )
 
     assert key == "dw-fix" and finalized == ["dw-fix"] and not dispatched
     assert task.dw_ids == ["DW-1"]  # the ids it ran under, untouched
@@ -28589,7 +29098,9 @@ def test_run_bundle_clears_superseded_bundle_state_on_divergent_adoption(
     generation = task.generation
     dispatched = _stub_run_story(engine, monkeypatch)
 
-    key = engine._run_bundle(Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 1)
+    key = engine._run_bundle(
+        Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 1, landed=frozenset()
+    )
 
     assert key == "dw-fix" and dispatched == [task]
     assert task.dw_ids == ["DW-2"]
@@ -28650,7 +29161,9 @@ def test_bundle_retry_prompt_never_offers_a_superseded_bundles_parked_work(
     assert f"preserved at `{ref}`" in engine._generic_bundle_prompt(task, None)
     _stub_run_story(engine, monkeypatch)
 
-    engine._run_bundle(Bundle(name="fix", dw_ids=tuple(adopted), intent="next"), 1)
+    engine._run_bundle(
+        Bundle(name="fix", dw_ids=tuple(adopted), intent="next"), 1, landed=frozenset()
+    )
 
     prompt = engine._generic_bundle_prompt(task, None)
     assert task.preserve_ref == ref  # the ref itself is never cleared...
@@ -28689,7 +29202,9 @@ def test_run_bundle_keeps_bundle_state_when_the_reset_task_already_agrees(
     generation = task.generation
     _stub_run_story(engine, monkeypatch)
 
-    engine._run_bundle(Bundle(name="fix", dw_ids=("DW-1", "DW-2"), intent="again"), 1)
+    engine._run_bundle(
+        Bundle(name="fix", dw_ids=("DW-1", "DW-2"), intent="again"), 1, landed=frozenset()
+    )
 
     assert task.bundle_closes_intended == ["DW-1", "DW-2"]
     assert task.spec_file == "spec-dw-1-dw-2.md"
@@ -28719,7 +29234,7 @@ def test_run_bundle_clears_nothing_when_recovery_finished_the_bundle(project, mo
     dispatched = _stub_run_story(engine, monkeypatch)
     monkeypatch.setattr(engine, "_finalize_commit_phase", lambda t: None)
 
-    engine._run_bundle(Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 1)
+    engine._run_bundle(Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 1, landed=frozenset())
 
     assert not dispatched
     assert task.bundle_closes_intended == ["DW-1"]
@@ -28948,7 +29463,9 @@ def test_run_bundle_refuses_when_every_candidate_key_is_taken(project, monkeypat
     dispatched = _stub_run_story(engine, monkeypatch)
     before = set(engine.state.tasks)
 
-    key = engine._run_bundle(Bundle(name="fix", dw_ids=("DW-9",), intent="ninth"), 1)
+    key = engine._run_bundle(
+        Bundle(name="fix", dw_ids=("DW-9",), intent="ninth"), 1, landed=frozenset()
+    )
 
     assert key is None and not dispatched
     assert set(engine.state.tasks) == before  # no task minted
@@ -33535,7 +34052,10 @@ def test_a_target_that_already_holds_the_source_is_no_completion_while_the_sourc
     replayed: list[str] = []
 
     def merge_spy(*args, **kwargs):
-        replayed.append("merge")
+        # Main-checkout merges only: the moved target also composes a
+        # throwaway pre-check candidate, which merges in its own worktree.
+        if Path(args[0]).resolve() == project.repo_root.resolve():
+            replayed.append("merge")
         return merge(*args, **kwargs)
 
     monkeypatch.setattr(verify, "merge_branch", merge_spy)
@@ -33727,7 +34247,10 @@ def test_a_forged_reflog_transition_does_not_stand_for_a_retired_receipts_comple
     replayed: list[str] = []
 
     def merge_spy(*args, **kwargs):
-        replayed.append("merge")
+        # Main-checkout merges only: the moved target also composes a
+        # throwaway pre-check candidate, which merges in its own worktree.
+        if Path(args[0]).resolve() == project.repo_root.resolve():
+            replayed.append("merge")
         return merge(*args, **kwargs)
 
     validate = artifact_publication.validate_integrated
@@ -34030,6 +34553,170 @@ def test_typed_merge_refusal_retires_receipt_before_target_remedy(project, monke
     assert final.integration_attempt is None
     assert final.artifact_publication_complete
     assert not Path(final.worktree_path).exists()
+
+
+def _operator_side_commit(repo, rel, content):
+    """A commit off HEAD~1 holding ``rel`` = ``content``, built with plumbing so
+    the main checkout (dirty ledger and all) never switches branches."""
+    index = repo / ".git" / "operator-side.index"
+    env = {**os.environ, "GIT_INDEX_FILE": str(index)}
+
+    def plumb(*args, stdin=None):
+        return (
+            subprocess.run(
+                ["git", *args], cwd=repo, env=env, input=stdin, capture_output=True, check=True
+            )
+            .stdout.decode()
+            .strip()
+        )
+
+    blob = plumb("hash-object", "-w", "--stdin", stdin=content)
+    plumb("read-tree", "HEAD~1")
+    plumb("update-index", "--add", "--cacheinfo", f"100644,{blob},{rel}")
+    tree = plumb("write-tree")
+    index.unlink()
+    commit = plumb("commit-tree", tree, "-p", "HEAD~1", "-m", "operator side")
+    git(repo, "update-ref", "refs/heads/operator-side", commit)
+
+
+@pytest.mark.parametrize(
+    "kind, touched",
+    [
+        # an incoming path the cleanup never touched: add/add conflict stages
+        ("tracked", "report"),
+        # the cleanup's own operand (a precleaned untracked collision): staged add
+        ("pending-tracked", "report"),
+        # no receipt path at all: the gate passes and the restore still runs
+        ("pending-tracked", "operator-only.txt"),
+    ],
+    ids=("incoming-path-conflict", "cleanup-operand", "unrelated-path"),
+)
+def test_typed_refusal_retire_keeps_a_foreign_merge_on_a_receipt_path(
+    project, monkeypatch, kind, touched
+):
+    """DW-682: an operator `git merge` begun after the receipt was armed — here
+    in the gap before `merge_branch`'s MERGE_HEAD probe, so the real merge
+    raises `MergeForeignStateError` — must keep its content and index stages
+    on a receipt path. The retire's restore wrote every receipt path back
+    unconditionally; now it stands behind `integration_retire_state_recoverable`
+    and the receipt stays live, journaled, when that proof fails.
+
+    Ablation: drop the gate in `_retire_unmoved_integration_attempt` and the
+    two receipt-path rows fail (content and stages flattened, receipt retired);
+    `unrelated-path` stays green either way — it pins that the gate is
+    path-scoped, not a blanket refusal whenever MERGE_HEAD exists: there the
+    restore runs and the receipt is kept by the restore's own completeness
+    reading of the foreign staged path."""
+    effect, destination, accepted = _git_bound_publication_bundle(project, kind)
+    if kind == "pending-tracked":
+        destination.write_bytes(accepted)  # an untracked collision the cleanup removes
+    repo = project.project
+    if touched == "report":
+        touched = destination.relative_to(repo).as_posix()
+    _operator_side_commit(repo, touched, b"operator side\n")
+    engine, _ = make_sweep(
+        project,
+        [triage_effect(bundle_plan()), effect],
+        policy=isolated_policy(keep_failed=False, merge_strategy="merge"),
+    )
+    merge = verify.merge_branch
+    foreign: dict[str, object] = {}
+
+    def operator_merges_first(*args, **kwargs):
+        proc = subprocess.run(
+            ["git", "merge", "--no-commit", "--no-ff", "operator-side"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+        )
+        assert verify.merge_in_progress(repo), proc.stdout + proc.stderr
+        foreign["bytes"] = (repo / touched).read_bytes()
+        foreign["stages"] = git(repo, "ls-files", "--stage", "--", touched)
+        return merge(*args, **kwargs)
+
+    monkeypatch.setattr(verify, "merge_branch", operator_merges_first)
+
+    summary = engine.run()
+
+    assert summary.paused and not summary.crashed
+    assert "a merge this run did not start" in summary.paused_reason
+    assert verify.merge_in_progress(repo)
+    assert (repo / touched).read_bytes() == foreign["bytes"]
+    assert git(repo, "ls-files", "--stage", "--", touched) == foreign["stages"]
+    task = load_state(engine.run_dir).tasks["dw-fix"]
+    [refusal] = _records(engine, "artifact-publication-refused")
+    assert "typed Git refusal target restoration failed" in refusal["error"]
+    if touched == "operator-only.txt":
+        # the gate passes and the restore runs: the precleaned collision is back;
+        # the receipt is still kept, by the restore's own completeness reading
+        # of the foreign staged path outside every receipt path
+        assert destination.read_bytes() == accepted
+        assert "restoration is incomplete" in refusal["error"]
+        assert "a merge this run did not start" not in refusal["error"]
+        assert task.integration_attempt is not None
+        return
+    if kind == "tracked":
+        assert " 2\t" in foreign["stages"] and " 3\t" in foreign["stages"]
+    assert task.integration_attempt is not None
+    assert task.integration_attempt["phase"] == "cleanup-applied"
+    assert "a merge this run did not start" in refusal["error"]
+
+
+def test_typed_refusal_retire_still_restores_the_runs_own_index_residue(project, monkeypatch):
+    """DW-682's gate reads a receipt path's index only while a merge this run
+    did not start is in progress. The run's own refusal can leave index
+    residue there too — a squash conflict that also adds a file keeps its
+    stages and staged add, since `checkout HEAD --` fails on a path HEAD
+    lacks — and with no foreign MERGE_HEAD the retire restores it and retires
+    the receipt, as before. Here the unit adds `report.bin`, which HEAD lacks,
+    and the synthetic squash leaves it as that staged add (stage 0, the
+    branch's bytes in the worktree).
+
+    Ablation: gate the restore on `integration_retire_state_recoverable`
+    alone and the receipt is kept, journaled as a foreign merge."""
+    effect, destination, _accepted = _git_bound_publication_bundle(project, "pending-tracked")
+    repo = project.project
+    rel = destination.relative_to(repo).as_posix()
+    engine, _ = make_sweep(
+        project,
+        [triage_effect(bundle_plan()), effect],
+        policy=isolated_policy(keep_failed=False, merge_strategy="squash"),
+    )
+
+    def squash_conflict_residue(*_args, **_kwargs):
+        theirs = (
+            subprocess.run(
+                ["git", "hash-object", "-w", "--stdin"],
+                cwd=repo,
+                input=b"theirs\n",
+                capture_output=True,
+                check=True,
+            )
+            .stdout.decode()
+            .strip()
+        )
+        subprocess.run(
+            ["git", "update-index", "--index-info"],
+            cwd=repo,
+            input=f"100644 {theirs} 0\t{rel}\n".encode(),
+            check=True,
+        )
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(b"theirs\n")
+        assert " 0\t" in git(repo, "ls-files", "--stage", "--", rel)
+        raise verify.MergeConflictError("synthetic squash conflict, residue left staged")
+
+    monkeypatch.setattr(verify, "merge_branch", squash_conflict_residue)
+
+    summary = engine.run()
+
+    assert summary.paused and not summary.crashed
+    assert "content conflict" in summary.paused_reason
+    assert not verify.merge_in_progress(repo)
+    assert not destination.exists()
+    assert git(repo, "ls-files", "--stage", "--", rel) == ""
+    assert load_state(engine.run_dir).tasks["dw-fix"].integration_attempt is None
+    assert not _records(engine, "artifact-publication-refused")
 
 
 def test_same_parent_and_message_impostor_cannot_satisfy_integration_receipt(project, monkeypatch):
@@ -34770,7 +35457,10 @@ def test_isolated_publication_crash_replays_frozen_bytes_before_sweep(
     merged_again: list[str] = []
 
     def merge_spy(*args, **kwargs):
-        merged_again.append("merge")
+        # Main-checkout merges only: the moved target also composes a
+        # throwaway pre-check candidate, which merges in its own worktree.
+        if Path(args[0]).resolve() == project.repo_root.resolve():
+            merged_again.append("merge")
         return merge(*args, **kwargs)
 
     # the receipt was retired with its row and the reflog transition under
@@ -41509,3 +42199,776 @@ def test_sweep_stranded_bundle_clock_closed(project, wall):
     engine._warn_stranded_bundles()
 
     assert _clock_of(task) == (20.0, 20.0, None)
+
+
+# --- receipt pre-check: a bundle whose target moved is composed and verified first
+
+
+def _diverge_bundle_after_open(project, monkeypatch, name="operator.txt", content="op\n"):
+    """Commit to the target right after the bundle's worktree is cut, so its
+    dispatch base is stale by landing time: the shape a fanned-out sweep's later
+    bundles see, reproduced at max_parallel=1. ``name`` is appended to when it
+    exists already (``src.txt``), so the bundle's own append then conflicts."""
+    import bmad_loop.engine as eng
+
+    real_open = eng.open_unit_workspace
+    diverged: list[str] = []
+
+    def diverging_open(*a, **k):
+        unit = real_open(*a, **k)
+        path = project.project / name
+        before = path.read_text(encoding="utf-8") if path.exists() else ""
+        path.write_text(before + content, encoding="utf-8")
+        git(project.project, "add", "--", name)
+        git(project.project, "commit", "-q", "-m", f"operator commits {name}")
+        diverged.append(verify.rev_parse_head(project.project))
+        return unit
+
+    monkeypatch.setattr(eng, "open_unit_workspace", diverging_open)
+    return diverged
+
+
+def _spy_bundle_candidate_verify(engine, monkeypatch, *, candidate_cmd: str | None = None):
+    """Record every `[verify]` pass's resolved cwd; with ``candidate_cmd`` a pass
+    inside a candidate worktree runs that command instead."""
+    from bmad_loop.workspace import candidate_worktrees_dir
+
+    ran: list[Path] = []
+    real_run = verify.run_verify_commands
+    candidates = candidate_worktrees_dir(engine.run_dir).resolve()
+
+    def counting_run(policy, cwd):
+        where = Path(cwd).resolve()
+        ran.append(where)
+        if candidate_cmd is not None and where.is_relative_to(candidates):
+            policy = replace(policy, verify=replace(policy.verify, commands=(candidate_cmd,)))
+        return real_run(policy, cwd)
+
+    monkeypatch.setattr(verify, "run_verify_commands", counting_run)
+    return ran
+
+
+def _precheck_policy(*, shared_append: tuple[str, ...] = (), **scm) -> Policy:
+    from bmad_loop.policy import ParallelPolicy
+
+    scm.setdefault("merge_strategy", "merge")
+    return replace(
+        isolated_policy(**scm),
+        verify=VerifyPolicy(commands=(_OK,)),
+        parallel=ParallelPolicy(shared_append=shared_append),
+    )
+
+
+def _candidates_left(engine) -> list[Path]:
+    from bmad_loop.workspace import candidate_worktrees_dir
+
+    root = candidate_worktrees_dir(engine.run_dir)
+    return sorted(root.iterdir()) if root.is_dir() else []
+
+
+def _spy_merge_calls(monkeypatch) -> list[dict]:
+    calls: list[dict] = []
+    real_merge = verify.merge_branch
+
+    def spy(repo, *a, **k):
+        calls.append({"repo": Path(repo).resolve(), **k})
+        return real_merge(repo, *a, **k)
+
+    monkeypatch.setattr(verify, "merge_branch", spy)
+    return calls
+
+
+def test_unmoved_bundle_runs_no_precheck_and_merge_call_unchanged(project, monkeypatch):
+    """Every sequential sweep lands on an unmoved target: no pre-check is owed, so
+    nothing is composed and the direct merge is called exactly as before — one
+    call, on the main checkout, with no ``config`` kwarg even though
+    ``shared_append`` is set.
+
+    Ablation: force `_receipt_precheck`'s ``owed`` to True and a
+    `candidate-composed` row and a second merge call appear (FAILS)."""
+    write_ledger(project, {"DW-1": "open"})
+    engine, _ = make_sweep(
+        project,
+        [triage_effect(bundle_plan()), wt_bundle_dev(project)],
+        policy=_precheck_policy(shared_append=("src.txt",)),
+    )
+    calls = _spy_merge_calls(monkeypatch)
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed
+    assert engine.state.tasks["dw-fix"].phase == Phase.DONE
+    assert len(calls) == 1
+    assert calls[0]["repo"] == project.project.resolve()
+    assert "config" not in calls[0]
+    assert not [k for k in journal_kinds(engine) if k.startswith("candidate-")]
+    from bmad_loop.workspace import candidate_worktrees_dir
+
+    assert not candidate_worktrees_dir(engine.run_dir).exists()
+
+
+def test_moved_target_bundle_prechecks_then_lands_with_receipt(project, monkeypatch):
+    """A bundle whose target moved since dispatch is composed onto the new head and
+    verified there before its receipt is armed, then lands through the unchanged
+    receipt-bound direct merge. The pre-check persists nothing and its candidate
+    is discarded once the merge is validated.
+
+    Ablation: remove the `_receipt_precheck` call site in `merge_local` and no
+    `candidate-composed` / `candidate-verify` rows appear (FAILS)."""
+    write_ledger(project, {"DW-1": "open"})
+    diverged = _diverge_bundle_after_open(project, monkeypatch)
+    engine, _ = make_sweep(
+        project,
+        [triage_effect(bundle_plan()), wt_bundle_dev(project)],
+        policy=_precheck_policy(),
+    )
+    ran = _spy_bundle_candidate_verify(engine, monkeypatch)
+    composed_trees: list[str] = []
+    real_append = engine.journal.append
+
+    def capture(kind, **fields):
+        if kind == "candidate-composed":
+            composed_trees.append(verify.revision_tree_oid(project.project, fields["candidate"]))
+        return real_append(kind, **fields)
+
+    monkeypatch.setattr(engine.journal, "append", capture)
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed
+    task = engine.state.tasks["dw-fix"]
+    assert task.phase == Phase.DONE
+    assert task.integration_candidate is None and task.integration_attempt is None
+    kinds = [
+        k
+        for k in journal_kinds(engine)
+        if k in {"candidate-composed", "candidate-verify", "unit-merge-started", "unit-merged"}
+    ]
+    assert kinds == ["candidate-composed", "candidate-verify", "unit-merge-started", "unit-merged"]
+    [row] = _records(engine, "candidate-verify")
+    assert (row["verify"], row["verify_ok"], row["cause"]) == ("ran", True, "moved")
+    assert row["target_before"] == diverged[0]
+    [merged] = _records(engine, "unit-merged")
+    assert merged["operation_id"]
+    from bmad_loop.workspace import candidate_worktrees_dir
+
+    candidates = candidate_worktrees_dir(engine.run_dir).resolve()
+    assert [p for p in ran if p.is_relative_to(candidates)]
+    head = verify.rev_parse_head(project.project)
+    assert composed_trees == [verify.revision_tree_oid(project.project, head)]
+    assert _candidates_left(engine) == []
+
+
+def test_moved_target_precheck_failure_escalates_before_any_receipt(project, monkeypatch):
+    """A pre-check candidate failing ``[verify]`` escalates with the target at the
+    operator's commit and NO receipt: nothing was armed, nothing was merged, and
+    no reflog row of this run's integration exists. The reason offers only the
+    re-arm, since sweeps refuse ``--adopt-branch``.
+
+    Ablation: move the pre-check call after the first `_arm_integration_attempt`
+    and a `unit-merge-started` row / a persisted receipt appear (FAILS)."""
+    write_ledger(project, {"DW-1": "open"})
+    diverged = _diverge_bundle_after_open(project, monkeypatch)
+    engine, _ = make_sweep(
+        project,
+        [triage_effect(bundle_plan()), wt_bundle_dev(project)],
+        policy=_precheck_policy(),
+    )
+    _spy_bundle_candidate_verify(engine, monkeypatch, candidate_cmd="exit 1")
+
+    summary = engine.run()
+
+    assert summary.paused and not summary.crashed
+    task = load_state(engine.run_dir).tasks["dw-fix"]
+    assert task.phase == Phase.ESCALATED
+    assert task.integration_attempt is None and task.integration_candidate is None
+    assert verify.rev_parse_head(project.project) == diverged[0]
+    kinds = journal_kinds(engine)
+    assert "unit-merge-started" not in kinds and "unit-merged" not in kinds
+    [row] = _records(engine, "candidate-verify")
+    assert (row["verify"], row["verify_ok"]) == ("ran", False)
+    branch = verify.current_branch(project.project)
+    reflog = git(project.project, "reflog", "show", "--format=%gs", f"refs/heads/{branch}")
+    assert "bmad-loop-integrate:" not in reflog
+    reason = engine.state.paused_reason or ""
+    assert "failed [verify]" in reason
+    assert "--adopt-branch" not in reason
+    assert f"bmad-loop resolve {engine.state.run_id}" in reason
+
+
+def test_moved_target_precheck_under_never_composes_without_verify(project, monkeypatch):
+    """``verify_candidate = "never"`` still composes the pre-check on a moved
+    target (the union merge and the tree assertion keep applying) and journals
+    the verify step as skipped/never; the bundle then lands."""
+    write_ledger(project, {"DW-1": "open"})
+    _diverge_bundle_after_open(project, monkeypatch)
+    engine, _ = make_sweep(
+        project,
+        [triage_effect(bundle_plan()), wt_bundle_dev(project)],
+        policy=_precheck_policy(verify_candidate="never"),
+    )
+    ran = _spy_bundle_candidate_verify(engine, monkeypatch)
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed
+    assert engine.state.tasks["dw-fix"].phase == Phase.DONE
+    assert len(_records(engine, "candidate-composed")) == 1
+    [row] = _records(engine, "candidate-verify")
+    assert (row["verify"], row["verify_ok"], row["cause"]) == ("skipped", None, "never")
+    from bmad_loop.workspace import candidate_worktrees_dir
+
+    candidates = candidate_worktrees_dir(engine.run_dir).resolve()
+    assert not [p for p in ran if p.is_relative_to(candidates)]
+    assert "unit-merged" in journal_kinds(engine)
+
+
+@pytest.mark.parametrize("strategy", ["merge", "squash"])
+def test_moved_target_shared_append_unions_on_direct_merge(project, monkeypatch, strategy):
+    """A ``shared_append`` file both the operator and the bundle appended to
+    composes with git's union driver on the pre-check candidate AND on the
+    receipt-bound direct merge: the target's line, then the bundle's.
+
+    Ablation: drop the direct merge's ``config`` kwarg and the direct merge
+    conflicts on ``src.txt`` and escalates (FAILS)."""
+    write_ledger(project, {"DW-1": "open"})
+    _diverge_bundle_after_open(project, monkeypatch, "src.txt", "target line\n")
+    engine, _ = make_sweep(
+        project,
+        [triage_effect(bundle_plan()), wt_bundle_dev(project)],
+        policy=_precheck_policy(shared_append=("src.txt",), merge_strategy=strategy),
+    )
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed
+    assert engine.state.tasks["dw-fix"].phase == Phase.DONE
+    lines = (project.project / "src.txt").read_text(encoding="utf-8").splitlines()
+    assert lines[-2:] == ["target line", "change for dw-fix"]
+    assert _candidates_left(engine) == []
+
+
+def test_precheck_tree_mismatch_restores_target_and_pauses(project, monkeypatch):
+    """A receipt-bound merge whose landed tree differs from the verified pre-check
+    candidate's is restored through the receipt and PAUSES — never escalates, as a
+    resolve re-arm would clear the receipt that is the restore authority. Forced
+    here by a merge spy that adds a file only inside the candidate.
+
+    Ablation: delete the tree assertion in `merge_local` and the bundle lands
+    with the unverified tree (FAILS)."""
+    write_ledger(project, {"DW-1": "open"})
+    diverged = _diverge_bundle_after_open(project, monkeypatch)
+    engine, _ = make_sweep(
+        project,
+        [triage_effect(bundle_plan()), wt_bundle_dev(project)],
+        policy=_precheck_policy(),
+    )
+    from bmad_loop.workspace import candidate_worktrees_dir
+
+    candidates = candidate_worktrees_dir(engine.run_dir).resolve()
+    real_merge = verify.merge_branch
+
+    def candidate_only_extra(repo, *a, **k):
+        out = real_merge(repo, *a, **k)
+        if Path(repo).resolve().is_relative_to(candidates):
+            (Path(repo) / "candidate-only.txt").write_text("x\n", encoding="utf-8")
+            git(Path(repo), "add", "--", "candidate-only.txt")
+            git(Path(repo), "commit", "-q", "-m", "candidate-only")
+        return out
+
+    monkeypatch.setattr(verify, "merge_branch", candidate_only_extra)
+
+    summary = engine.run()
+
+    assert summary.paused and not summary.crashed
+    task = load_state(engine.run_dir).tasks["dw-fix"]
+    assert task.phase != Phase.ESCALATED and task.phase != Phase.DONE
+    assert task.integration_attempt is not None
+    assert task.integration_attempt["outcome"] == "refused-restored"
+    assert verify.rev_parse_head(project.project) == diverged[0]
+    [row] = _records(engine, "candidate-precheck-mismatch")
+    assert row["story_key"] == "dw-fix" and row["head"] != row["candidate"]
+    assert "unit-merged" not in journal_kinds(engine)
+    assert "pre-check candidate" in (engine.state.paused_reason or "")
+
+
+def test_host_loss_after_precheck_reprechecks_on_resume(project, monkeypatch):
+    """A host lost after the pre-check but before git ran leaves no pre-check
+    state to trust: the resume composes and verifies a fresh pre-check, then
+    lands."""
+    write_ledger(project, {"DW-1": "open"})
+    _diverge_bundle_after_open(project, monkeypatch)
+    engine, _ = make_sweep(
+        project,
+        [triage_effect(bundle_plan()), wt_bundle_dev(project)],
+        policy=_precheck_policy(),
+    )
+    from bmad_loop.workspace import candidate_worktrees_dir
+
+    candidates = candidate_worktrees_dir(engine.run_dir).resolve()
+    real_merge = verify.merge_branch
+
+    def host_loss_before_git(repo, *a, **k):
+        if not Path(repo).resolve().is_relative_to(candidates):
+            raise RuntimeError("host lost before git")
+        return real_merge(repo, *a, **k)
+
+    monkeypatch.setattr(verify, "merge_branch", host_loss_before_git)
+    assert engine.run().crashed
+    monkeypatch.setattr(verify, "merge_branch", real_merge)
+    resumed, adapter = resume_sweep(project, engine, [])
+
+    summary = resumed.run()
+
+    assert not summary.paused and not summary.crashed
+    assert adapter.sessions == []
+    assert resumed.state.tasks["dw-fix"].phase == Phase.DONE
+    assert len(_records(resumed, "candidate-composed")) == 2
+    assert "unit-merged" in journal_kinds(resumed)
+
+
+# ----------------------------------------------- v7 sweep bundle worker runs
+#
+# A sweep worker (`workerrun`) is a sweep run with `state.worker_of` set: it
+# binds the one bundle its coordinator registered as a placeholder task
+# (`story_filter`), copies that placeholder's intent document verbatim, drives
+# the bundle to BUILT in its own worktree on the pinned dispatch base, and
+# leaves every landing, ledger publication and harvest carry to its
+# coordinator. Driven here as a T3 store (a nested store repository holding the
+# ledger, shared by every checkout) under worktree isolation. Real git, mock
+# adapter, zero tokens.
+
+_BW_COORD_ID = "20990101-000000-c0de"
+_BW_WORKER_ID = "20990101-000001-c0de"
+_BW_KEY = "dw-fix-things"
+_BW_INTENT = (
+    "# Deferred-work bundle: fix-things\n"
+    "\n"
+    "bundle_name: fix-things\n"
+    "dw_ids: DW-1\n"
+    "\n"
+    "## Intent\n"
+    "\n"
+    "Coordinator triage prose: bound the retry ceiling and keep the backoff\n"
+    "capped at the configured limit, nothing else.\n"
+    "\n"
+    "## Human decision\n"
+    "\n"
+    "The operator chose option 2: keep the legacy flag for one more release.\n"
+    "\n"
+    "## Ledger entries (verbatim)\n"
+    "\n"
+    "### DW-1: placeholder body the coordinator rendered\n"
+)
+
+
+def _bw_dev_effect(paths: ProjectPaths, name: str, *, deferred=None):
+    """A v7 build-auto bundle session inside the unit worktree (``spec.cwd``):
+    it edits the checkout's code and finishes the plan, which lives in the shared
+    store, at `built`."""
+
+    def effect(spec):
+        cwd = Path(spec.cwd)
+        baseline = rev_parse_head(cwd)
+        source = cwd / "src.txt"
+        source.write_text(source.read_text(encoding="utf-8") + f"change for dw-{name}\n", "utf-8")
+        plan = _v7_plan(paths, name)
+        write_spec(plan, "built", baseline, deferred=deferred)
+        return SessionResult(
+            status="completed",
+            result_json={
+                "workflow": "auto-dev",
+                "story_key": f"dw-{name}",
+                "spec_file": str(plan),
+                "baseline_commit": baseline,
+                "tasks_total": 1,
+                "tasks_done": 1,
+                "verification": [],
+                "escalations": [],
+                "followup_review_recommended": False,
+            },
+        )
+
+    return effect
+
+
+def _bw_policy(**kwargs) -> Policy:
+    return Policy(
+        gates=GatesPolicy(mode="none"),
+        notify=QUIET,
+        review=ReviewPolicy(enabled=False),
+        dev=DevPolicy(skill="bmad-dev-auto"),
+        scm=ScmPolicy(isolation="worktree", rollback_on_failure=True, delete_branch=False),
+        **kwargs,
+    )
+
+
+def _bw_coordinator(paths: ProjectPaths, topology, *, worker_run_id: str = _BW_WORKER_ID):
+    """Save the coordinator's state: an unfinished v7 sweep holding the bundle's
+    placeholder task (ids and an intent document in its own run dir) and a
+    worker record naming ``worker_run_id``. Returns the coordinator's run dir and
+    its intent document."""
+    from bmad_loop.coordinator import WorkerRecord
+
+    repo = paths.repo_root
+    coord_dir = paths.project / ".bmad-loop" / "runs" / _BW_COORD_ID
+    intent = coord_dir / "bundles" / "fix-things" / "intent.md"
+    intent.parent.mkdir(parents=True)
+    intent.write_text(_BW_INTENT, encoding="utf-8")
+    base = rev_parse_head(repo)
+    coord = RunState(
+        run_id=_BW_COORD_ID,
+        project=str(paths.project),
+        started_at="now",
+        run_type="sweep",
+        store_topology=topology.to_dict(),
+        initiative=paths.active_initiative,
+        initiative_folder=str(paths.initiative_folder),
+        target_branch=verify.current_branch(repo),
+    )
+    coord.tasks[_BW_KEY] = StoryTask(
+        story_key=_BW_KEY, epic=0, dw_ids=["DW-1"], bundle_file=str(intent)
+    )
+    record = WorkerRecord(
+        story_key=_BW_KEY,
+        run_id=worker_run_id,
+        slot=1,
+        pid=0,
+        dispatch_seq=None,
+        dispatch_base=base,
+        state="running",
+    )
+    coord.workers[_BW_KEY] = record.to_dict()
+    save_state(coord_dir, coord)
+    return coord_dir, intent
+
+
+def _bw_engine(
+    paths: ProjectPaths, topology, script, policy: Policy, state: RunState | None = None
+):
+    """A `SweepEngine` for the worker run ``_BW_WORKER_ID`` (slot 1 of 2) of
+    ``_BW_COORD_ID``, built like `make_sweep` builds a run, with the worker pins
+    `runsetup.compose_sweep` stamps. ``state`` resumes a saved one instead."""
+    repo = paths.repo_root
+    run_dir = paths.project / ".bmad-loop" / "runs" / _BW_WORKER_ID
+    if state is None:
+        state = RunState(
+            run_id=_BW_WORKER_ID,
+            project=str(paths.project),
+            started_at="now",
+            run_type="sweep",
+            store_topology=topology.to_dict(),
+            initiative=paths.active_initiative,
+            initiative_folder=str(paths.initiative_folder),
+            story_filter=_BW_KEY,
+            max_stories=1,
+            target_branch=verify.current_branch(repo),
+            worker_of=_BW_COORD_ID,
+            worker_slot=1,
+            worker_slots=2,
+            worker_base=rev_parse_head(repo),
+        )
+        state.run_dir_identity = platform_util.root_identity_record(run_dir)
+    adapter = MockAdapter(script, usage_per_session=TokenUsage(input_tokens=10, output_tokens=5))
+    engine = SweepEngine(
+        paths=paths,
+        policy=policy,
+        adapter=adapter,
+        run_dir=run_dir,
+        journal=Journal(run_dir),
+        state=state,
+        prompting=False,
+        prompter=DecisionPrompter(input_fn=lambda _: "", print_fn=lambda _line: None),
+    )
+    return engine, adapter
+
+
+def _bw_store(v7):
+    """The T3 store with `{DW-1: open}` committed in its own repository. Returns
+    the paths, the store, the ledger's store-relative path and the topology."""
+    store = v7.output_folder
+    paths = _v7_paths(v7)
+    write_ledger(paths, {"DW-1": "open"}, commit=False)
+    git(store, "add", "-A")
+    git(store, "commit", "-q", "-m", "ledger")
+    ledger_rel = paths.deferred_work.resolve().relative_to(store.resolve()).as_posix()
+    topology = ticketstore.assess_store(paths, "worktree")
+    assert isinstance(topology, ticketstore.StoreTopology) and topology.layout == "T3"
+    return paths, store, ledger_rel, topology
+
+
+def test_bundle_worker_builds_to_built_without_triage_or_dispatch_seq(project_v7_store_repo):
+    """A sweep worker binds its coordinator's placeholder bundle and drives it to
+    BUILT: one session (the bundle's dev, never a triage), no dispatch order
+    stamped, `worker-start` and `worker-built` journaled, the run finished with
+    its `worker-outcome.json` written, and the worker's own intent document is
+    the coordinator's bytes verbatim — triage prose and human decision note
+    included, which a re-render from the ledger would not reproduce.
+    Ablations (performed): (1) delete the `worker_of` dispatch to
+    `_bundle_worker_loop` at the head of `SweepEngine._loop` -> FAILED (the run
+    triages instead and registers no bundle task); (2) stamp the order in the
+    `worker_of` return of `Engine._land_driven_unit` with the
+    `WorkerIntegrationRefused` raise in `_record_dispatch` deleted -> FAILED
+    (`dispatch_seq` is 1); with that raise kept, the stamp crashes the run ->
+    FAILED (the run is not finished)."""
+    from bmad_loop import workerrun
+
+    paths, _store, _ledger_rel, topology = _bw_store(project_v7_store_repo)
+    _coord_dir, coord_intent = _bw_coordinator(paths, topology)
+    engine, adapter = _bw_engine(
+        paths, topology, [_bw_dev_effect(paths, "fix-things")], _bw_policy()
+    )
+    base = engine.state.worker_base
+
+    engine.run()
+
+    state = load_state(engine.run_dir)
+    task = state.tasks[_BW_KEY]
+    assert list(state.tasks) == [_BW_KEY]  # no triage task
+    assert len(adapter.sessions) == 1
+    assert "triage" not in adapter.sessions[0].task_id
+    assert task.phase == Phase.BUILT and task.commit_sha
+    assert task.dispatch_seq is None
+    assert task.dispatch_base == base
+    assert task.dw_ids == ["DW-1"]
+    assert state.finished and not state.paused_reason
+    [start] = _records(engine, "worker-start")
+    assert (start["story_key"], start["worker_of"], start["slot"], start["slots"]) == (
+        _BW_KEY,
+        _BW_COORD_ID,
+        1,
+        2,
+    )
+    [built] = _records(engine, "worker-built")
+    assert (built["story_key"], built["commit_sha"]) == (_BW_KEY, task.commit_sha)
+    worker_intent = engine.run_dir / "bundles" / "fix-things" / "intent.md"
+    assert Path(task.bundle_file) == worker_intent
+    assert worker_intent.read_bytes() == coord_intent.read_bytes()
+    outcome = workerrun.read_worker_outcome(engine.run_dir)
+    assert outcome is not None
+    assert (outcome["phase"], outcome["unit"], outcome["worker_of"]) == (
+        "built",
+        _BW_KEY,
+        _BW_COORD_ID,
+    )
+
+
+def test_bundle_worker_binds_its_readback_to_its_plan_slug(project_v7_store_repo):
+    """A worker run on a shared store names the exact plan slug
+    `<key>-bundle` in its bundle prompt, and binds the session's read-back
+    (`result_name_pattern`) to that slug's plan, its `-<n>` collision suffixes
+    and its no-plan fallback result: never a sibling's plan in the same
+    initiative folder, including a sibling whose key extends this one's.
+    Ablation (performed): return None from `SweepEngine._worker_plan_slug` ->
+    FAILED (the prompt keeps the lead hint and the read-back is unbound)."""
+    paths, _store, _ledger_rel, topology = _bw_store(project_v7_store_repo)
+    _bw_coordinator(paths, topology)
+    engine, adapter = _bw_engine(
+        paths, topology, [_bw_dev_effect(paths, "fix-things")], _bw_policy()
+    )
+
+    engine.run()
+
+    [dev] = adapter.sessions
+    assert f"Use exactly `{_BW_KEY}-bundle` as the plan slug" in dev.prompt
+    assert "Lead the plan slug" not in dev.prompt
+    pattern = dev.result_name_pattern
+    assert pattern is not None
+    for own in (
+        f"plan-{_BW_KEY}-bundle.md",
+        f"plan-{_BW_KEY}-bundle-2.md",
+        f"bmad-build-auto-result-{_BW_KEY}-bundle.md",
+    ):
+        assert re.fullmatch(pattern, own), own
+    for foreign in (
+        f"plan-{_BW_KEY}-2-bundle.md",  # the deduped sibling `dw-fix-things-2`
+        f"plan-{_BW_KEY}.md",
+        f"plan-{_BW_KEY}-bundle-cleanup.md",
+        "plan-fix-things.md",
+        f"spec-{_BW_KEY}-bundle.md",
+    ):
+        assert not re.fullmatch(pattern, foreign), foreign
+
+
+def test_sequential_sweep_on_a_shared_store_keeps_the_unbound_scan(project_v7_store_repo):
+    """A sequential v7 sweep has no sibling writer, so even on a shared store its
+    bundle prompt keeps the lead hint and its read-back scans unbound.
+    Ablation (performed): drop the `worker_of` clause of
+    `SweepEngine._worker_plan_slug` -> FAILED (the bind applies here too)."""
+    paths, _store, _ledger_rel, topology = _bw_store(project_v7_store_repo)
+    triage = triage_result(
+        ["DW-1"], bundles=[{"name": "fix-things", "dw_ids": ["DW-1"], "intent": "fix it"}]
+    )
+    engine, adapter = make_sweep(
+        paths,
+        [
+            triage_effect(triage),
+            _v7_bundle_dev_effect(paths, "fix-things", ["DW-1"], followup_review=False),
+        ],
+        policy=_v7_review_policy(enabled=False),
+        store_topology=topology.to_dict(),
+    )
+
+    engine.run()
+
+    dev = adapter.sessions[1]
+    assert "Lead the plan slug with `dw-fix-things`." in dev.prompt
+    assert "Use exactly" not in dev.prompt
+    assert dev.result_name_pattern is None
+
+
+def _bw_close_held(paths: ProjectPaths, run_id: str) -> list[str]:
+    """The ids the shared ledger holds closed under the bundle's note and the
+    operation id keyed on ``run_id``."""
+    return deferredwork.held_reopenable_closes(
+        paths.deferred_work.read_text(encoding="utf-8"),
+        ["DW-1"],
+        runs.bundle_close_note(_BW_KEY),
+        runs.bundle_close_operation_id(run_id, _BW_KEY),
+    )
+
+
+def test_bundle_worker_close_uses_coordinator_operation_id(project_v7_store_repo):
+    """The close a worker writes into the shared store's ledger is keyed on its
+    COORDINATOR's run id, so the coordinator's later reopen of a deferred bundle
+    (and the held-close discovery) finds it: the ledger holds DW-1 closed under
+    `bundle_close_operation_id(<coordinator>, key)` and under no operation of
+    the worker's own run id.
+    Ablation (performed): revert `SweepEngine._bundle_close_operation_id` to key
+    on `self.state.run_id` -> FAILED (the close is held under the worker's run id,
+    not the coordinator's)."""
+    paths, store, ledger_rel, topology = _bw_store(project_v7_store_repo)
+    _bw_coordinator(paths, topology)
+    engine, _ = _bw_engine(paths, topology, [_bw_dev_effect(paths, "fix-things")], _bw_policy())
+
+    engine.run()
+
+    task = load_state(engine.run_dir).tasks[_BW_KEY]
+    assert task.phase == Phase.BUILT
+    assert task.bundle_closes_intended == ["DW-1"]
+    assert not ledger_entries(paths)["DW-1"].open  # premise: the close is in the shared ledger
+    assert _bw_close_held(paths, _BW_COORD_ID) == ["DW-1"]
+    assert _bw_close_held(paths, _BW_WORKER_ID) == []
+    # a worker never publishes: the close stays uncommitted for its coordinator
+    assert deferredwork.open_ids(git(store, "show", f"HEAD:{ledger_rel}")) == {"DW-1"}
+    assert _records(engine, "store-committed") == []
+
+
+def test_bundle_worker_defer_leaves_harvest_and_close_for_coordinator(
+    project_v7_store_repo, tmp_path
+):
+    """A worker bundle whose accepted dev harvested a plan finding, then failed
+    its verify gate out to DEFERRED, takes the base defer alone: the harvest the
+    mount filed into the shared ledger is not carried (no `harvest-carried` row),
+    the bundle's close stays in place under the coordinator's operation id (not
+    reopened), and the store repository gets no commit. The reopen, the carry and the publish
+    are the coordinator's, in dispatch order.
+    Ablations (performed): (1) delete the `worker_of` early return in
+    `SweepEngine._carry_harvest_before_defer` -> FAILED (the worker carries the
+    harvest); (2) delete the `worker_of` arm in `SweepEngine._defer` -> FAILED
+    (the close is reopened and the deferred ledger published)."""
+    paths, store, ledger_rel, topology = _bw_store(project_v7_store_repo)
+    _bw_coordinator(paths, topology)
+    store_head = git(store, "rev-parse", "HEAD").strip()
+    policy = _bw_policy(
+        verify=VerifyPolicy(commands=(passes_once(tmp_path / "verify-ran"),)),
+        limits=LimitsPolicy(max_dev_attempts=1),
+    )
+    engine, _ = _bw_engine(
+        paths,
+        topology,
+        [_bw_dev_effect(paths, "fix-things", deferred=[SWEEP_FINDING])],
+        policy,
+    )
+
+    engine.run()
+
+    task = load_state(engine.run_dir).tasks[_BW_KEY]
+    assert task.phase == Phase.DEFERRED
+    assert task.harvested_deferrals  # premise: there was a harvest to carry
+    assert task.bundle_closes_intended == ["DW-1"]  # premise: the close was written
+    assert _records(engine, "harvest-carried") == []
+    # the mount's own harvest filed DW-2 into the shared ledger; nothing carried it
+    assert [r["dw_ids"] for r in _records(engine, "spec-deferrals-harvested")] == [["DW-2"]]
+    assert _records(engine, "sweep-bundle-reopened") == []
+    assert not ledger_entries(paths)["DW-1"].open
+    assert _bw_close_held(paths, _BW_COORD_ID) == ["DW-1"]
+    assert git(store, "rev-parse", "HEAD").strip() == store_head
+    assert [r for r in journal_kinds(engine) if r.startswith("store-commit")] == []
+
+
+def test_bundle_worker_resume_replays_no_deferred_carry(project_v7_store_repo):
+    """A resumed worker whose bundle stands DEFERRED and mounted with its harvest
+    carry still pending replays no carry: the coordinator carries a deferred
+    bundle's harvest in its integration lane. No `resume-ledger-carry` row, no
+    `harvest-carried` row, the ledger and the store untouched, and the settled
+    bundle runs no session.
+    Ablation (performed): delete the `worker_of` early return in
+    `SweepEngine._replay_unlatched_ledger_carries` -> FAILED (the base replay
+    journals `resume-ledger-carry` and carries the harvest)."""
+    paths, store, _ledger_rel, topology = _bw_store(project_v7_store_repo)
+    _bw_coordinator(paths, topology)
+    store_head = git(store, "rev-parse", "HEAD").strip()
+    ledger_before = paths.deferred_work.read_bytes()
+    engine, _ = _bw_engine(paths, topology, [], _bw_policy())
+    engine.state.tasks[_BW_KEY] = StoryTask(
+        story_key=_BW_KEY,
+        epic=0,
+        dw_ids=["DW-1"],
+        phase=Phase.DEFERRED,
+        dispatch_base=engine.state.worker_base,
+        worktree_path=str(paths.repo_root.parent / "unit"),
+        harvest_carry_commit_pending=True,
+        harvested_deferrals=[
+            {
+                "origin": "spec-deferred plan-dw-fix-things.md",
+                "title": SWEEP_FINDING["summary"],
+                "reason": SWEEP_FINDING["evidence"],
+                "location": SWEEP_FINDING["location"],
+                "severity": SWEEP_FINDING["severity"],
+                "source_spec": "plan-dw-fix-things.md",
+            }
+        ],
+    )
+    engine._save()
+    resumed, adapter = _bw_engine(
+        paths, topology, [], engine.policy, state=load_state(engine.run_dir)
+    )
+
+    summary = resumed.run()
+
+    assert not summary.crashed and not summary.paused
+    assert adapter.sessions == []
+    assert _records(resumed, "resume-ledger-carry") == []
+    assert _records(resumed, "harvest-carried") == []
+    assert paths.deferred_work.read_bytes() == ledger_before
+    assert git(store, "rev-parse", "HEAD").strip() == store_head
+    task = load_state(resumed.run_dir).tasks[_BW_KEY]
+    assert task.phase == Phase.DEFERRED
+    assert task.harvest_carry_commit_pending is True
+
+
+def test_bundle_worker_bind_refuses_foreign_worker_record(project_v7_store_repo):
+    """A coordinator whose worker record for the bundle names ANOTHER run does
+    not hand that bundle to this one: the bind pauses the worker at the story
+    gate before any task is registered (so a resume binds again), no session
+    runs and no intent document is copied.
+    Ablation (performed): delete the `record.get("run_id") != self.state.run_id`
+    check in `SweepEngine._bind_worker_unit` -> FAILED (the worker binds and
+    builds the bundle)."""
+    paths, _store, _ledger_rel, topology = _bw_store(project_v7_store_repo)
+    _bw_coordinator(paths, topology, worker_run_id="20990101-000002-beef")
+    engine, adapter = _bw_engine(
+        paths, topology, [_bw_dev_effect(paths, "fix-things")], _bw_policy()
+    )
+
+    engine.run()
+
+    state = load_state(engine.run_dir)
+    assert state.paused_stage == PAUSE_STORY_GATE
+    assert state.paused_story_key == _BW_KEY
+    assert "records no worker" in (state.paused_reason or "")
+    assert state.tasks == {}
+    assert not state.finished
+    assert adapter.sessions == []
+    assert not (engine.run_dir / "bundles").exists()
